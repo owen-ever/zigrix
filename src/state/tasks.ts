@@ -1,10 +1,34 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { rebuildTaskIndex } from './task-audit.js';
+import {
+  bindInitialOrchestrator,
+  createTask as commitCreateTask,
+  executeTaskCommand,
+  listOperationalRequests,
+  localOperatorPrincipal,
+  recordStaleDetection,
+  requestTaskBlock,
+  resolveBlockRequest,
+  resolveOrchestratorPrincipal,
+  resolveWorkerPrincipal,
+  type BindOrchestratorCommand,
+  type CreateTaskInput,
+  type SnapshotCommand,
+  type TopLevelCommand,
+} from './task-commands.js';
+import type {
+  CommandPrincipal,
+  CommitResult,
+  OrchestratorPrincipal,
+  TaskMetadataV2,
+} from './task-model.js';
+import { TaskContractError } from './task-model.js';
+import { normalizeLegacyV1, readTaskMetadata } from './task-store.js';
 import { appendEvent, loadEvents, nowIso } from './events.js';
-import { type ZigrixPaths, ensureBaseState } from './paths.js';
-
-// ─── Types ──────────────────────────────────────────────────────────────────
+import { ensureBaseState, type ZigrixPaths } from './paths.js';
 
 export type WorkPackage = {
   id: string;
@@ -25,18 +49,11 @@ export type ExecutionUnit = {
   dod: string;
 };
 
-export type ZigrixTask = {
-  taskId: string;
-  title: string;
-  description: string;
-  scale: string;
-  status: string;
-  createdAt: string;
-  updatedAt: string;
-  requiredAgents: string[];
+type LegacyReaderFields = {
   workerSessions: Record<string, unknown>;
-  projectDir?: string;
-  requestedBy?: string;
+  orchestratorId?: string;
+  orchestratorSessionKey?: string;
+  orchestratorSessionId?: string;
   selectedAgents?: string[];
   workPackages?: WorkPackage[];
   executionUnits?: ExecutionUnit[];
@@ -45,15 +62,19 @@ export type ZigrixTask = {
   requiredRoles?: string[];
   optionalRoles?: string[];
   roleAgentMap?: Record<string, string[]>;
-  orchestratorId?: string;
   qaAgentId?: string;
-  orchestratorSessionKey?: string;
-  orchestratorSessionId?: string;
   nextAction?: string;
   resumeHint?: string;
   staleReason?: string;
   staleReasons?: string[];
 };
+
+/** Read-only compatibility projection. Mutations must use task commands. */
+type TaskReaderRequired = Pick<TaskMetadataV2,
+  'taskId' | 'title' | 'description' | 'scale' | 'status' | 'createdAt' | 'updatedAt' | 'requiredAgents'>;
+export type ZigrixTask = TaskReaderRequired &
+  Partial<Omit<TaskMetadataV2, keyof TaskReaderRequired>> &
+  LegacyReaderFields;
 
 export type StaleReasonCode = 'stale_timeout' | 'session_dead' | 'missing_session_mapping';
 
@@ -84,22 +105,12 @@ export type StaleTaskSummary = {
   sessions: SessionDiagnosis[];
 };
 
-// ─── Paths ──────────────────────────────────────────────────────────────────
+type StalePolicyOptions = {
+  agentsStateDir?: string | null;
+  fallbackReason?: string;
+};
 
 const TASK_ID_RE = /^(DEV|TEST|TASK)-(\d{8})-(\d{3})$/;
-
-function metaPath(paths: ZigrixPaths, taskId: string): string {
-  return path.join(paths.tasksDir, `${taskId}.meta.json`);
-}
-
-function specPath(paths: ZigrixPaths, taskId: string): string {
-  return path.join(paths.tasksDir, `${taskId}.md`);
-}
-
-/** Legacy flat JSON path (backward compat read) */
-function legacyPath(paths: ZigrixPaths, taskId: string): string {
-  return path.join(paths.tasksDir, `${taskId}.json`);
-}
 
 export function resolveTaskPaths(paths: ZigrixPaths, taskId: string): {
   specPath: string;
@@ -107,23 +118,77 @@ export function resolveTaskPaths(paths: ZigrixPaths, taskId: string): {
   legacyPath: string;
 } {
   return {
-    specPath: specPath(paths, taskId),
-    metaPath: metaPath(paths, taskId),
-    legacyPath: legacyPath(paths, taskId),
+    specPath: path.join(paths.tasksDir, `${taskId}.md`),
+    metaPath: path.join(paths.tasksDir, `${taskId}.meta.json`),
+    legacyPath: path.join(paths.tasksDir, `${taskId}.json`),
   };
 }
 
-// ─── Read helpers ───────────────────────────────────────────────────────────
-
-function readJson(filePath: string): Record<string, unknown> | null {
-  try {
-    return JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>;
-  } catch {
-    return null;
-  }
+function assignmentStatus(state: TaskMetadataV2['units'][number]['state']): string {
+  if (state === 'DONE') return 'done';
+  if (state === 'BLOCKED_RESULT') return 'blocked';
+  if (state === 'PREPARED') return 'prepared';
+  return 'dispatched';
 }
 
-// ─── Task ID generation ─────────────────────────────────────────────────────
+function projectForLegacyReaders(snapshot: TaskMetadataV2): ZigrixTask {
+  const workerSessions: Record<string, unknown> = {};
+  for (const unit of snapshot.units) {
+    const assignment = unit.assignments.find((candidate) => candidate.epoch === unit.currentAssignmentEpoch);
+    if (!assignment) continue;
+    workerSessions[assignment.agentId] = {
+      status: assignmentStatus(unit.state),
+      unitId: unit.id,
+      assignmentEpoch: assignment.epoch,
+      label: assignment.label,
+      projectDir: assignment.projectDir,
+      ...(assignment.sessionKey ? { sessionKey: assignment.sessionKey } : {}),
+      ...(assignment.sessionId ? { sessionId: assignment.sessionId } : {}),
+      ...(assignment.runId ? { runId: assignment.runId } : {}),
+    };
+  }
+  return {
+    ...structuredClone(snapshot),
+    workerSessions,
+    ...(snapshot.orchestrator ? {
+      orchestratorId: snapshot.orchestrator.agentId,
+      orchestratorSessionKey: snapshot.orchestrator.sessionKey,
+      orchestratorSessionId: snapshot.orchestrator.sessionId,
+    } : {}),
+    executionUnits: snapshot.units.map((unit) => ({
+      id: unit.id,
+      title: unit.title,
+      kind: 'implementation',
+      owner: unit.owner,
+      workPackage: '',
+      dependsOn: [],
+      parallel: false,
+      status: unit.state === 'DONE' ? 'DONE' : unit.state === 'IN_PROGRESS' ? 'IN_PROGRESS' : 'OPEN',
+      dod: '',
+    })),
+  };
+}
+
+function loadSnapshot(paths: ZigrixPaths, taskId: string): TaskMetadataV2 | null {
+  const current = readTaskMetadata(paths, taskId);
+  if (current) return current;
+  return normalizeLegacyV1(paths, taskId)?.snapshot ?? null;
+}
+
+export function loadTask(paths: ZigrixPaths, taskId: string): ZigrixTask | null {
+  const snapshot = loadSnapshot(paths, taskId);
+  return snapshot ? projectForLegacyReaders(snapshot) : null;
+}
+
+export function listTasks(paths: ZigrixPaths): ZigrixTask[] {
+  ensureBaseState(paths);
+  const taskIds = new Set<string>();
+  for (const name of fs.readdirSync(paths.tasksDir)) {
+    const match = /^(.*?)(?:\.meta\.json|\.json)$/.exec(name);
+    if (match && TASK_ID_RE.test(match[1])) taskIds.add(match[1]);
+  }
+  return [...taskIds].sort().map((taskId) => loadTask(paths, taskId)).filter((task): task is ZigrixTask => task !== null);
+}
 
 export function nextTaskId(paths: ZigrixPaths, prefix = 'DEV'): string {
   ensureBaseState(paths);
@@ -133,208 +198,44 @@ export function nextTaskId(paths: ZigrixPaths, prefix = 'DEV'): string {
   for (const name of fs.readdirSync(paths.tasksDir)) {
     const base = name.replace(/\.(meta\.json|json|md)$/, '');
     const match = TASK_ID_RE.exec(base);
-    if (match && base.startsWith(idPrefix)) {
-      maxN = Math.max(maxN, Number(match[3]));
-    }
+    if (match && base.startsWith(idPrefix)) maxN = Math.max(maxN, Number(match[3]));
   }
   return `${idPrefix}${String(maxN + 1).padStart(3, '0')}`;
 }
 
-// ─── Spec template ──────────────────────────────────────────────────────────
-
-function renderSpecMd(task: ZigrixTask): string {
-  return [
-    '# Task Spec',
-    '',
-    '## 0) Task Metadata',
-    `- Task ID: \`${task.taskId}\``,
-    `- Title: ${task.title}`,
-    `- Scale: \`${task.scale}\``,
-    `- Status: \`${task.status}\``,
-    `- Created: ${task.createdAt}`,
-    task.requestedBy ? `- Requested by: ${task.requestedBy}` : null,
-    task.projectDir ? `- Project dir: ${task.projectDir}` : null,
-    `- Meta: \`${task.taskId}.meta.json\``,
-    '',
-    '## Spec Rule',
-    '- `normal|risky|large`: 이 문서 작성/갱신 완료 전 작업 진행 금지',
-    '- `simple`: 요약형 허용, 문서 파일은 반드시 생성',
-    '- 사람용 문서. 기계용 정보는 `.meta.json` 우선.',
-    '',
-    '## 1) Scope',
-    '### In-Scope',
-    task.description,
-    '',
-    '### Out-of-Scope',
-    '- (TBD)',
-    '',
-    '## 2) Orchestration Plan',
-    `- Required agents: ${task.requiredAgents.join(', ') || '(none)'}`,
-    task.selectedAgents?.length ? `- Selected agents: ${task.selectedAgents.join(', ')}` : null,
-    '',
-    '## 3) Notes',
-    '- (TBD)',
-    '',
-  ].filter((line) => line !== null).join('\n');
-}
-
-// ─── Save / Load ────────────────────────────────────────────────────────────
-
-export function saveTask(paths: ZigrixPaths, task: ZigrixTask): ZigrixTask {
+/** Typed CREATE adapter. The caller owns taskId and commandId generation. */
+export function createTask(paths: ZigrixPaths, input: CreateTaskInput): CommitResult {
   ensureBaseState(paths);
-  task.updatedAt = nowIso();
+  return commitCreateTask(paths, input);
+}
 
-  // Write meta.json (machine data)
-  fs.writeFileSync(metaPath(paths, task.taskId), `${JSON.stringify(task, null, 2)}\n`, 'utf8');
-
-  // Write .md spec if it doesn't exist yet (don't overwrite human edits)
-  const mdPath = specPath(paths, task.taskId);
-  if (!fs.existsSync(mdPath)) {
-    fs.writeFileSync(mdPath, renderSpecMd(task), 'utf8');
+/** Strict compatibility name: first binding still requires the core bootstrap capability. */
+export function bindOrchestratorSession(paths: ZigrixPaths, taskId: string, command: BindOrchestratorCommand): CommitResult {
+  if (typeof taskId !== 'string' || !command || command.operation !== 'BIND_ORCHESTRATOR') {
+    throw new TaskContractError('metadata_invalid', 'bindOrchestratorSession requires a typed BIND_ORCHESTRATOR command');
   }
-
-  rebuildIndex(paths);
-  return task;
+  return bindInitialOrchestrator(paths, taskId, command);
 }
 
-export function loadTask(paths: ZigrixPaths, taskId: string): ZigrixTask | null {
-  // Prefer .meta.json, fall back to legacy .json
-  const meta = readJson(metaPath(paths, taskId));
-  if (meta) return meta as ZigrixTask;
-  const legacy = readJson(legacyPath(paths, taskId));
-  return legacy as ZigrixTask | null;
-}
-
-export function listTasks(paths: ZigrixPaths): ZigrixTask[] {
-  ensureBaseState(paths);
-  const seen = new Set<string>();
-  const tasks: ZigrixTask[] = [];
-
-  for (const name of fs.readdirSync(paths.tasksDir).sort()) {
-    let taskId: string | null = null;
-
-    if (name.endsWith('.meta.json')) {
-      taskId = name.replace(/\.meta\.json$/, '');
-    } else if (name.endsWith('.json') && !name.endsWith('.meta.json')) {
-      taskId = name.replace(/\.json$/, '');
-    }
-
-    if (!taskId || seen.has(taskId)) continue;
-    if (!TASK_ID_RE.test(taskId)) continue;
-
-    const data = loadTask(paths, taskId);
-    if (data) {
-      seen.add(taskId);
-      tasks.push(data);
-    }
+/** Strict compatibility name. Raw status strings are deliberately rejected. */
+export function updateTaskStatus(
+  paths: ZigrixPaths,
+  taskId: string,
+  command: TopLevelCommand,
+  principal: CommandPrincipal,
+): CommitResult {
+  if (!command || typeof command !== 'object' || !('operation' in command) || !principal) {
+    throw new TaskContractError('metadata_invalid', 'updateTaskStatus requires a typed command and exact principal');
   }
-
-  return tasks;
+  return executeTaskCommand(paths, taskId, command, principal);
 }
-
-// ─── Events ─────────────────────────────────────────────────────────────────
 
 export function listTaskEvents(paths: ZigrixPaths, taskId?: string): Array<Record<string, unknown>> {
   const rows = loadEvents(paths.eventsFile);
   return taskId ? rows.filter((row) => String(row.taskId ?? '') === taskId) : rows;
 }
 
-// ─── Create ─────────────────────────────────────────────────────────────────
-
-export function createTask(paths: ZigrixPaths, params: {
-  title: string;
-  description: string;
-  scale?: string;
-  requiredAgents?: string[];
-  projectDir?: string;
-  requestedBy?: string;
-  prefix?: string;
-}): ZigrixTask {
-  const task: ZigrixTask = {
-    taskId: nextTaskId(paths, params.prefix ?? 'DEV'),
-    title: params.title,
-    description: params.description,
-    scale: params.scale ?? 'normal',
-    status: 'OPEN',
-    createdAt: nowIso(),
-    updatedAt: nowIso(),
-    requiredAgents: [...(params.requiredAgents ?? [])],
-    workerSessions: {},
-    ...(params.projectDir ? { projectDir: params.projectDir } : {}),
-    ...(params.requestedBy ? { requestedBy: params.requestedBy } : {}),
-  };
-  saveTask(paths, task);
-  appendEvent(paths.eventsFile, {
-    event: 'task_created',
-    taskId: task.taskId,
-    status: 'OPEN',
-    title: task.title,
-    scale: task.scale,
-    payload: { requiredAgents: task.requiredAgents, projectDir: params.projectDir ?? null },
-  });
-  rebuildIndex(paths);
-  return task;
-}
-
-// ─── Status transitions ─────────────────────────────────────────────────────
-
-export function updateTaskStatus(paths: ZigrixPaths, taskId: string, status: string): ZigrixTask | null {
-  const task = loadTask(paths, taskId);
-  if (!task) return null;
-  task.status = status;
-  saveTask(paths, task);
-  appendEvent(paths.eventsFile, { event: 'task_status_changed', taskId, status });
-  rebuildIndex(paths);
-  return task;
-}
-
-export function bindOrchestratorSession(paths: ZigrixPaths, params: {
-  taskId: string;
-  agentId: string;
-  sessionKey: string;
-  sessionId?: string;
-}): Record<string, unknown> | null {
-  const task = loadTask(paths, params.taskId);
-  if (!task) return null;
-
-  const parsed = parseAgentSubagentSessionKey(params.sessionKey);
-  if (parsed && parsed.agentId !== params.agentId) {
-    throw new Error(
-      `orchestrator bind validation failed: sessionKey belongs to '${parsed.agentId}', expected '${params.agentId}'`,
-    );
-  }
-
-  const resolvedSessionId = params.sessionId ?? parsed?.sessionId ?? null;
-  task.orchestratorId = params.agentId;
-  task.orchestratorSessionKey = params.sessionKey;
-  if (resolvedSessionId) {
-    task.orchestratorSessionId = resolvedSessionId;
-  } else {
-    delete task.orchestratorSessionId;
-  }
-  saveTask(paths, task);
-  appendEvent(paths.eventsFile, {
-    event: 'orchestrator_bound',
-    taskId: params.taskId,
-    phase: 'dispatch',
-    actor: 'zigrix',
-    targetAgent: params.agentId,
-    status: task.status,
-    sessionKey: params.sessionKey,
-    sessionId: resolvedSessionId,
-    payload: { agentId: params.agentId },
-  });
-  rebuildIndex(paths);
-  return {
-    ok: true,
-    taskId: params.taskId,
-    agentId: params.agentId,
-    sessionKey: params.sessionKey,
-    sessionId: resolvedSessionId,
-    status: task.status,
-  };
-}
-
+/** Compatibility operational event only; it never touches command-owned snapshot fields. */
 export function recordTaskProgress(paths: ZigrixPaths, params: {
   taskId: string;
   actor: string;
@@ -342,357 +243,125 @@ export function recordTaskProgress(paths: ZigrixPaths, params: {
   unitId?: string;
   workPackage?: string;
 }): Record<string, unknown> | null {
-  const task = loadTask(paths, params.taskId);
-  if (!task) return null;
-  saveTask(paths, task);
-  const event = appendEvent(paths.eventsFile, {
+  if (!loadSnapshot(paths, params.taskId)) return null;
+  if (!params.actor.trim() || !params.message.trim()) throw new TaskContractError('metadata_invalid', 'Progress actor and message are required');
+  return appendEvent(paths.eventsFile, {
     event: 'progress_report',
     taskId: params.taskId,
     phase: 'execution',
     actor: params.actor,
-    payload: {
-      message: params.message,
-      unitId: params.unitId,
-      workPackage: params.workPackage,
-    },
+    payload: { message: params.message, unitId: params.unitId, workPackage: params.workPackage },
   });
-  rebuildIndex(paths);
-  return event;
-}
-
-// ─── Stale policy ───────────────────────────────────────────────────────────
-
-type StalePolicyOptions = {
-  agentsStateDir?: string | null;
-  fallbackReason?: string;
-};
-
-type TaskSessionRef = {
-  scope: 'orchestrator' | 'worker';
-  agentId: string;
-  sessionKey: string;
-  sessionId: string | null;
-};
-
-function toNonEmptyString(value: unknown): string | null {
-  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
 }
 
 function parseAgentSubagentSessionKey(sessionKey: string): { agentId: string; sessionId: string } | null {
-  const matched = sessionKey.match(/^agent:([^:]+):subagent:([^:\s]+)$/);
-  if (!matched) return null;
-  return { agentId: matched[1], sessionId: matched[2] };
+  const matched = /^agent:([^:]+):subagent:([^:\s]+)$/.exec(sessionKey);
+  return matched ? { agentId: matched[1], sessionId: matched[2] } : null;
 }
 
-function resolveSessionIdFromSessionsJson(agentsStateDir: string, agentId: string, sessionKey: string): string | null {
+function readMappedSessionId(agentsStateDir: string, agentId: string, sessionKey: string): string | null {
   try {
-    const sessionsJsonPath = path.join(agentsStateDir, agentId, 'sessions', 'sessions.json');
-    const raw = JSON.parse(fs.readFileSync(sessionsJsonPath, 'utf8')) as Record<string, unknown>;
-    const entry = raw[sessionKey];
+    const value = JSON.parse(fs.readFileSync(path.join(agentsStateDir, agentId, 'sessions', 'sessions.json'), 'utf8')) as Record<string, unknown>;
+    const entry = value[sessionKey];
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
-    return toNonEmptyString((entry as Record<string, unknown>).sessionId);
+    const sessionId = (entry as Record<string, unknown>).sessionId;
+    return typeof sessionId === 'string' && sessionId.length > 0 ? sessionId : null;
   } catch {
     return null;
   }
 }
 
-function listDeletedSessionPaths(agentsStateDir: string, agentId: string, sessionId: string): string[] {
-  const sessionsDir = path.join(agentsStateDir, agentId, 'sessions');
-  if (!fs.existsSync(sessionsDir)) return [];
-  const prefix = `${sessionId}.jsonl.deleted.`;
-  try {
-    return fs.readdirSync(sessionsDir)
-      .filter((name) => name.startsWith(prefix))
-      .sort((a, b) => b.localeCompare(a))
-      .map((name) => path.join(sessionsDir, name));
-  } catch {
-    return [];
-  }
-}
-
-function collectTaskSessionRefs(task: ZigrixTask): TaskSessionRef[] {
-  const refs: TaskSessionRef[] = [];
-
-  if (task.orchestratorSessionKey && task.orchestratorId) {
-    refs.push({
-      scope: 'orchestrator',
-      agentId: task.orchestratorId,
-      sessionKey: task.orchestratorSessionKey,
-      sessionId: task.orchestratorSessionId ?? null,
-    });
-  }
-
-  for (const [agentId, raw] of Object.entries(task.workerSessions ?? {})) {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
-    const data = raw as Record<string, unknown>;
-    const sessionKey = toNonEmptyString(data.sessionKey);
-    if (!sessionKey) continue;
-    refs.push({
-      scope: 'worker',
-      agentId,
-      sessionKey,
-      sessionId: toNonEmptyString(data.sessionId),
-    });
-  }
-
-  return refs;
+function diagnoseSession(agentsStateDir: string, scope: SessionDiagnosis['scope'], agentId: string, sessionKey: string, explicitSessionId?: string): SessionDiagnosis {
+  const parsed = parseAgentSubagentSessionKey(sessionKey);
+  const resolvedAgentId = parsed?.agentId ?? agentId;
+  const sessionId = explicitSessionId ?? parsed?.sessionId ?? readMappedSessionId(agentsStateDir, resolvedAgentId, sessionKey);
+  const mappingSource: SessionDiagnosis['mappingSource'] = explicitSessionId ? 'explicit' : parsed ? 'parsed' : sessionId ? 'sessions_json' : 'none';
+  if (!sessionId) return { scope, agentId: resolvedAgentId, sessionKey, sessionId: null, mappingSource, state: 'missing', reason: 'missing_session_mapping', activePath: null, deletedPath: null };
+  const activePath = path.join(agentsStateDir, resolvedAgentId, 'sessions', `${sessionId}.jsonl`);
+  if (fs.existsSync(activePath)) return { scope, agentId: resolvedAgentId, sessionKey, sessionId, mappingSource, state: 'active', reason: null, activePath, deletedPath: null };
+  const sessionsDir = path.dirname(activePath);
+  const deletedPath = fs.existsSync(sessionsDir)
+    ? fs.readdirSync(sessionsDir).filter((name) => name.startsWith(`${sessionId}.jsonl.deleted.`)).sort().at(-1)
+    : undefined;
+  return deletedPath
+    ? { scope, agentId: resolvedAgentId, sessionKey, sessionId, mappingSource, state: 'deleted', reason: 'session_dead', activePath: null, deletedPath: path.join(sessionsDir, deletedPath) }
+    : { scope, agentId: resolvedAgentId, sessionKey, sessionId, mappingSource, state: 'missing', reason: null, activePath: null, deletedPath: null };
 }
 
 function diagnoseTaskSessions(task: ZigrixTask, agentsStateDir?: string | null): SessionDiagnosis[] {
   if (!agentsStateDir) return [];
-
-  return collectTaskSessionRefs(task).map((ref) => {
-    const parsed = parseAgentSubagentSessionKey(ref.sessionKey);
-    const agentId = parsed?.agentId ?? ref.agentId;
-
-    let resolvedSessionId = ref.sessionId;
-    let mappingSource: SessionDiagnosis['mappingSource'] = ref.sessionId ? 'explicit' : 'none';
-
-    if (!resolvedSessionId && parsed) {
-      resolvedSessionId = parsed.sessionId;
-      mappingSource = 'parsed';
-    }
-
-    if (!resolvedSessionId) {
-      const mappedSessionId = resolveSessionIdFromSessionsJson(agentsStateDir, agentId, ref.sessionKey);
-      if (mappedSessionId) {
-        resolvedSessionId = mappedSessionId;
-        mappingSource = 'sessions_json';
-      }
-    }
-
-    if (!resolvedSessionId) {
-      return {
-        scope: ref.scope,
-        agentId,
-        sessionKey: ref.sessionKey,
-        sessionId: null,
-        mappingSource,
-        state: 'missing',
-        reason: 'missing_session_mapping',
-        activePath: null,
-        deletedPath: null,
-      };
-    }
-
-    const activePath = path.join(agentsStateDir, agentId, 'sessions', `${resolvedSessionId}.jsonl`);
-    if (fs.existsSync(activePath)) {
-      return {
-        scope: ref.scope,
-        agentId,
-        sessionKey: ref.sessionKey,
-        sessionId: resolvedSessionId,
-        mappingSource,
-        state: 'active',
-        reason: null,
-        activePath,
-        deletedPath: null,
-      };
-    }
-
-    const deletedPaths = listDeletedSessionPaths(agentsStateDir, agentId, resolvedSessionId);
-    if (deletedPaths.length > 0) {
-      return {
-        scope: ref.scope,
-        agentId,
-        sessionKey: ref.sessionKey,
-        sessionId: resolvedSessionId,
-        mappingSource,
-        state: 'deleted',
-        reason: 'session_dead',
-        activePath: null,
-        deletedPath: deletedPaths[0],
-      };
-    }
-
-    return {
-      scope: ref.scope,
-      agentId,
-      sessionKey: ref.sessionKey,
-      sessionId: resolvedSessionId,
-      mappingSource,
-      state: 'missing',
-      reason: null,
-      activePath: null,
-      deletedPath: null,
-    };
-  });
-}
-
-function joinUniqueAgentIds(diagnoses: SessionDiagnosis[], reason: SessionDiagnosis['reason']): string {
-  const agentIds = Array.from(new Set(diagnoses.filter((item) => item.reason === reason).map((item) => item.agentId)));
-  return agentIds.join(', ') || 'unknown-agent';
-}
-
-function buildStaleGuidance(task: ZigrixTask, reasonCode: StaleReasonCode, hours: number, diagnoses: SessionDiagnosis[]): {
-  reason: string;
-  nextAction: string;
-  resumeHint: string;
-  reportLine: string;
-} {
-  if (reasonCode === 'session_dead') {
-    const agents = joinUniqueAgentIds(diagnoses, 'session_dead');
-    return {
-      reason: 'session_dead',
-      nextAction: `respawn the deleted OpenClaw session for ${agents} and re-register it before resuming ${task.taskId}`,
-      resumeHint: `start a fresh session for ${agents}, then update zigrix with the new session key/sessionId before continuing the blocked task`,
-      reportLine: `${task.taskId}: BLOCKED session_dead (${agents})`,
-    };
+  const diagnoses: SessionDiagnosis[] = [];
+  if (task.orchestrator) diagnoses.push(diagnoseSession(agentsStateDir, 'orchestrator', task.orchestrator.agentId, task.orchestrator.sessionKey, task.orchestrator.sessionId));
+  for (const unit of task.units ?? []) {
+    const assignment = unit.assignments.find((item) => item.epoch === unit.currentAssignmentEpoch);
+    if (assignment?.sessionKey) diagnoses.push(diagnoseSession(agentsStateDir, 'worker', assignment.agentId, assignment.sessionKey, assignment.sessionId));
   }
-
-  if (reasonCode === 'missing_session_mapping') {
-    const agents = joinUniqueAgentIds(diagnoses, 'missing_session_mapping');
-    return {
-      reason: 'missing_session_mapping',
-      nextAction: `repair or re-register the missing session mapping for ${agents} before resuming ${task.taskId}`,
-      resumeHint: `re-run worker/orchestrator registration with --session-key and --session-id so zigrix can resolve the backing OpenClaw session`,
-      reportLine: `${task.taskId}: BLOCKED missing_session_mapping (${agents})`,
-    };
-  }
-
-  return {
-    reason: 'stale_timeout',
-    nextAction: `inspect the latest progress for ${task.taskId} and either report, refresh progress, or respawn the worker after ${hours}h of inactivity`,
-    resumeHint: 'check task status/events/evidence, then continue with a fresh worker registration if the original session is no longer active',
-    reportLine: `${task.taskId}: BLOCKED stale_timeout (> ${hours}h)`, 
-  };
+  return diagnoses;
 }
 
-function buildStaleTaskSummary(task: ZigrixTask, hours: number, agentsStateDir?: string | null, fallbackReason = 'stale_timeout'): StaleTaskSummary | null {
-  const cutoff = Date.now() - hours * 3600 * 1000;
-  const timedOut = Date.parse(task.updatedAt) < cutoff;
-  const diagnoses = diagnoseTaskSessions(task, agentsStateDir);
-  const hasDeletedSession = diagnoses.some((item) => item.reason === 'session_dead');
-  const hasMissingMapping = diagnoses.some((item) => item.reason === 'missing_session_mapping');
-
-  if (!hasDeletedSession && !timedOut) return null;
-
-  const reasons = new Set<StaleReasonCode>();
-  if (timedOut) reasons.add('stale_timeout');
-  if (hasDeletedSession) reasons.add('session_dead');
-  if (hasMissingMapping) reasons.add('missing_session_mapping');
-
-  const reasonCode: StaleReasonCode = hasDeletedSession
-    ? 'session_dead'
-    : hasMissingMapping && timedOut
-      ? 'missing_session_mapping'
-      : 'stale_timeout';
-
-  const guidance = buildStaleGuidance(task, reasonCode, hours, diagnoses);
-  const reason = reasonCode === 'stale_timeout' ? fallbackReason : guidance.reason;
-
-  return {
-    taskId: task.taskId,
-    title: task.title,
-    updatedAt: task.updatedAt,
-    hoursThreshold: hours,
-    timedOut,
-    reason,
-    reasonCode,
-    reasons: Array.from(reasons),
-    nextAction: guidance.nextAction,
-    resumeHint: guidance.resumeHint,
-    reportLine: guidance.reportLine,
-    sessions: diagnoses,
-  };
+function guidance(task: ZigrixTask, code: StaleReasonCode, hours: number, diagnoses: SessionDiagnosis[]): Pick<StaleTaskSummary, 'reason' | 'nextAction' | 'resumeHint' | 'reportLine'> {
+  const agents = [...new Set(diagnoses.filter((item) => item.reason === code).map((item) => item.agentId))].join(', ') || 'unknown-agent';
+  if (code === 'session_dead') return { reason: code, nextAction: `respawn the deleted OpenClaw session for ${agents} and re-register it before resuming ${task.taskId}`, resumeHint: `start a fresh session for ${agents}, then register its exact session binding`, reportLine: `${task.taskId}: session_dead (${agents})` };
+  if (code === 'missing_session_mapping') return { reason: code, nextAction: `repair or re-register the missing session mapping for ${agents} before resuming ${task.taskId}`, resumeHint: 'register both session key and session id before continuing', reportLine: `${task.taskId}: missing_session_mapping (${agents})` };
+  return { reason: code, nextAction: `inspect ${task.taskId} after ${hours}h of inactivity and let the bound orchestrator decide`, resumeHint: 'inspect audit, assignments, and evidence before issuing a transition command', reportLine: `${task.taskId}: stale_timeout (> ${hours}h)` };
 }
 
 export function findStaleTasks(paths: ZigrixPaths, hours = 24, options: StalePolicyOptions = {}): StaleTaskSummary[] {
-  return listTasks(paths)
-    .filter((task) => task.status === 'IN_PROGRESS')
-    .map((task) => buildStaleTaskSummary(task, hours, options.agentsStateDir, options.fallbackReason ?? 'stale_timeout'))
-    .filter((task): task is StaleTaskSummary => task !== null);
+  const cutoff = Date.now() - hours * 3_600_000;
+  const latestProgress = new Map<string, string>();
+  for (const event of loadEvents(paths.eventsFile)) {
+    if (event.event !== 'progress_report' || typeof event.taskId !== 'string' || typeof event.ts !== 'string') continue;
+    const previous = latestProgress.get(event.taskId);
+    if (!previous || Date.parse(event.ts) > Date.parse(previous)) latestProgress.set(event.taskId, event.ts);
+  }
+  return listTasks(paths).filter((task) => task.status === 'IN_PROGRESS').flatMap((task) => {
+    const updatedAt = latestProgress.get(task.taskId) ?? task.updatedAt;
+    const timedOut = Number.isFinite(Date.parse(updatedAt)) && Date.parse(updatedAt) < cutoff;
+    const sessions = diagnoseTaskSessions(task, options.agentsStateDir);
+    const dead = sessions.some((item) => item.reason === 'session_dead');
+    const missing = sessions.some((item) => item.reason === 'missing_session_mapping');
+    if (!timedOut && !dead) return [];
+    const reasonCode: StaleReasonCode = dead ? 'session_dead' : missing ? 'missing_session_mapping' : 'stale_timeout';
+    const reasons: StaleReasonCode[] = [
+      ...(timedOut ? ['stale_timeout' as const] : []),
+      ...(dead ? ['session_dead' as const] : []),
+      ...(missing ? ['missing_session_mapping' as const] : []),
+    ];
+    const text = guidance(task, reasonCode, hours, sessions);
+    return [{ taskId: task.taskId, title: task.title, updatedAt, hoursThreshold: hours, timedOut,
+      ...text, reason: reasonCode === 'stale_timeout' ? options.fallbackReason ?? text.reason : text.reason,
+      reasonCode, reasons, sessions }];
+  });
 }
 
+/** Records request-only stale detections. It never performs the BLOCK transition. */
 export function applyStalePolicy(paths: ZigrixPaths, hours = 24, reason = 'stale_timeout', options: StalePolicyOptions = {}): Record<string, unknown> {
   const staleTasks = findStaleTasks(paths, hours, { ...options, fallbackReason: reason });
   const changed = staleTasks.map((summary) => {
-    const task = loadTask(paths, summary.taskId);
-    if (!task) return null;
-
-    task.status = 'BLOCKED';
-    task.nextAction = summary.nextAction;
-    task.resumeHint = summary.resumeHint;
-    task.staleReason = summary.reasonCode;
-    task.staleReasons = summary.reasons;
-    saveTask(paths, task);
-
-    const event = appendEvent(paths.eventsFile, {
-      event: 'task_blocked',
-      taskId: task.taskId,
-      phase: 'recovery',
-      actor: 'zigrix',
-      status: 'BLOCKED',
-      payload: {
-        reason: summary.reason,
-        reasonCode: summary.reasonCode,
-        reasons: summary.reasons,
-        previousStatus: 'IN_PROGRESS',
-        hoursThreshold: hours,
-        timedOut: summary.timedOut,
-        nextAction: summary.nextAction,
-        resumeHint: summary.resumeHint,
-        reportLine: summary.reportLine,
-        sessions: summary.sessions,
-      },
-    });
-
-    return {
-      taskId: task.taskId,
-      reason: summary.reason,
-      reasonCode: summary.reasonCode,
-      reasons: summary.reasons,
-      nextAction: summary.nextAction,
-      resumeHint: summary.resumeHint,
-      reportLine: summary.reportLine,
-      sessions: summary.sessions,
-      event,
-    };
-  }).filter((item): item is NonNullable<typeof item> => item !== null);
-
-  rebuildIndex(paths);
-  return { ok: true, hours, requestedReason: reason, count: changed.length, changed };
+    const commandId = crypto.createHash('sha256').update(`zigrix-stale-v1\0${summary.taskId}\0${summary.updatedAt}\0${summary.reason}\0${hours}`).digest('hex');
+    const result = recordStaleDetection(paths, { commandId, taskId: summary.taskId, reason: summary.reason, diagnostic: {
+      reasonCode: summary.reasonCode, reasons: summary.reasons, hoursThreshold: hours, timedOut: summary.timedOut,
+      nextAction: summary.nextAction, resumeHint: summary.resumeHint, sessions: summary.sessions,
+    } });
+    return { taskId: summary.taskId, requestOnly: true, result };
+  });
+  return { ok: changed.every((item) => item.result.ok), requestOnly: true, hours, requestedReason: reason, count: changed.length, changed };
 }
-
-// ─── Index ──────────────────────────────────────────────────────────────────
 
 export function rebuildIndex(paths: ZigrixPaths): Record<string, unknown> {
   ensureBaseState(paths);
-  const tasks = listTasks(paths);
-  const events = loadEvents(paths.eventsFile);
-  const activeStatuses = new Set(['OPEN', 'IN_PROGRESS', 'BLOCKED', 'DONE_PENDING_REPORT']);
-  const statusBuckets: Record<string, string[]> = {};
-  const taskSummaries: Record<string, Record<string, unknown>> = {};
-  const activeTasks: Record<string, Record<string, unknown>> = {};
-
-  for (const task of tasks) {
-    statusBuckets[task.status] ??= [];
-    statusBuckets[task.status].push(task.taskId);
-    const summary = {
-      title: task.title,
-      status: task.status,
-      scale: task.scale,
-      requiredAgents: task.requiredAgents,
-      projectDir: task.projectDir ?? null,
-      updatedAt: task.updatedAt,
-    };
-    taskSummaries[task.taskId] = summary;
-    if (activeStatuses.has(task.status)) activeTasks[task.taskId] = summary;
-  }
-
-  const index = {
-    version: '2.0',
-    updatedAt: nowIso(),
-    policy: {
-      sourceOfTruth: 'tasks.jsonl',
-      projection: 'index.json',
-      qaRequiredForAllScales: true,
-    },
-    counts: { tasks: tasks.length, events: events.length },
-    statusBuckets,
-    activeTasks,
-    taskSummaries,
-  };
-  fs.writeFileSync(paths.indexFile, `${JSON.stringify(index, null, 2)}\n`, 'utf8');
-  return index;
+  return rebuildTaskIndex(paths) as unknown as Record<string, unknown>;
 }
+
+export {
+  bindInitialOrchestrator,
+  executeTaskCommand,
+  listOperationalRequests,
+  localOperatorPrincipal,
+  recordStaleDetection,
+  requestTaskBlock,
+  resolveBlockRequest,
+  resolveOrchestratorPrincipal,
+  resolveWorkerPrincipal,
+};
+export type { BindOrchestratorCommand, CreateTaskInput, SnapshotCommand, OrchestratorPrincipal };

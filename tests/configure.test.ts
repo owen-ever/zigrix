@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -44,6 +45,29 @@ describe('configure', () => {
     expect(result.ok).toBe(true);
     expect(result.action).toBe('configure');
     expect(result.sections).toEqual(['agents', 'rules', 'workspace', 'path', 'skills']);
+    expect(result.skillsResult).toBeNull();
+  });
+
+  it('fails truthfully when skills are explicitly requested without OpenClaw', async () => {
+    const result = await runConfigure({
+      sections: ['skills'],
+      silent: true,
+      yes: true,
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.skillsResult).toMatchObject({
+      ok: false,
+      failed: ['*'],
+      outcomes: [{
+        skill: '*',
+        status: 'failed',
+        code: 'openclaw_home_not_found',
+      }],
+    });
+    expect(result.warnings).toEqual([
+      expect.stringContaining('openclaw_home_not_found'),
+    ]);
   });
 
   it('reconfigures only specified sections', async () => {
@@ -107,5 +131,65 @@ describe('configure', () => {
     expect(result.agentsRegistered).toContain('orch-main');
     // main should not be registered
     expect(result.agentsRegistered).not.toContain('main');
+  });
+
+  it('returns ok=false and preserves managed skill drift as a conflict', async () => {
+    fs.mkdirSync(openclawHome, { recursive: true });
+    const first = await runConfigure({ sections: ['skills'], silent: true, yes: true });
+    expect(first.ok).toBe(true);
+
+    const target = path.join(openclawHome, 'skills', 'oz', 'SKILL.md');
+    const userContent = `${fs.readFileSync(target, 'utf8')}\nconfigure user drift\n`;
+    fs.writeFileSync(target, userContent);
+
+    const result = await runConfigure({ sections: ['skills'], silent: true, yes: true });
+    const outcome = result.skillsResult?.outcomes.find((item) => item.skill === 'oz');
+
+    expect(result.ok).toBe(false);
+    expect(outcome).toMatchObject({
+      status: 'conflict',
+      code: 'managed_target_conflict',
+    });
+    expect(fs.readFileSync(target, 'utf8')).toBe(userContent);
+  });
+
+  it('returns ok=false when skill synchronization fails', async () => {
+    fs.mkdirSync(openclawHome, { recursive: true });
+    fs.writeFileSync(path.join(openclawHome, 'skills'), 'occupied');
+
+    const result = await runConfigure({ sections: ['skills'], silent: true, yes: true });
+
+    expect(result.ok).toBe(false);
+    expect(result.skillsResult?.failed).toEqual(['*']);
+    expect(result.skillsResult?.outcomes).toEqual([
+      expect.objectContaining({ skill: '*', status: 'failed', code: 'skill_sync_failed' }),
+    ]);
+  });
+
+  it('exits non-zero from the CLI when skill synchronization fails', () => {
+    fs.mkdirSync(openclawHome, { recursive: true });
+    fs.writeFileSync(path.join(openclawHome, 'skills'), 'occupied');
+
+    const cli = spawnSync(
+      process.execPath,
+      ['dist/index.js', 'configure', '--section', 'skills', '--yes', '--json'],
+      {
+        cwd: process.cwd(),
+        encoding: 'utf8',
+        env: { ...process.env, HOME: tmpDir, OPENCLAW_HOME: openclawHome },
+      },
+    );
+    const result = JSON.parse(cli.stdout) as {
+      ok: boolean;
+      skillsResult: { outcomes: Array<{ skill: string; status: string }> };
+    };
+
+    expect(cli.error).toBeUndefined();
+    expect(cli.signal).toBeNull();
+    expect(cli.status).not.toBe(0);
+    expect(result.ok).toBe(false);
+    expect(result.skillsResult.outcomes).toEqual([
+      expect.objectContaining({ skill: '*', status: 'failed' }),
+    ]);
   });
 });

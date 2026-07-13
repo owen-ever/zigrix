@@ -5,9 +5,10 @@ import { ROLE_HINTS, type StandardAgentRole } from '../agents/roles.js';
 import { resolveAbsolutePath } from '../config/defaults.js';
 import type { ZigrixConfig } from '../config/schema.js';
 import { composeOrchestratorPrompt, buildSpawnLabel } from './prompt-compose.js';
-import { appendEvent } from '../state/events.js';
-import { type ExecutionUnit, type WorkPackage, createTask, rebuildIndex, resolveTaskPaths, saveTask } from '../state/tasks.js';
+import { createTask } from '../state/task-commands.js';
 import { type ZigrixPaths, ensureBaseState } from '../state/paths.js';
+import { digestValue } from '../state/task-store.js';
+import { nextTaskId, resolveTaskPaths, type ZigrixTask } from '../state/tasks.js';
 
 const BASELINE_REQUIRED_ROLES: StandardAgentRole[] = ['orchestrator', 'qa'];
 const CANDIDATE_ROLE_ORDER: StandardAgentRole[] = ['frontend', 'backend', 'system', 'security'];
@@ -69,6 +70,7 @@ function resolveAgentSelection(config: ZigrixConfig, scale: string): {
   selectionHints: Record<string, string>;
   orchestratorId: string;
   qaAgentId: string;
+  securityAgentIds: string[];
 } {
   const scalePolicy = config.rules.scales[scale];
   if (!scalePolicy) {
@@ -119,6 +121,12 @@ function resolveAgentSelection(config: ZigrixConfig, scale: string): {
   if (!qaAgentId) {
     throw new Error('dispatch validation failed: no selected QA agent');
   }
+  const securityAgentIds = requiredRoles.includes('security')
+    ? requiredAgents.filter((agentId) => config.agents.registry[agentId]?.role === 'security')
+    : [];
+  if (requiredRoles.includes('security') && securityAgentIds.length === 0) {
+    throw new Error('dispatch validation failed: no selected security agent');
+  }
 
   return {
     requiredRoles,
@@ -129,6 +137,7 @@ function resolveAgentSelection(config: ZigrixConfig, scale: string): {
     selectionHints,
     orchestratorId: config.agents.orchestration.orchestratorId,
     qaAgentId,
+    securityAgentIds,
   };
 }
 
@@ -146,30 +155,15 @@ export function resolveConfiguredProjectDir(config: ZigrixConfig, explicitProjec
   return undefined;
 }
 
-function defaultWorkPackages(scale: string): WorkPackage[] {
-  return [
-    { id: 'WP1', key: 'planning', title: 'planning', parallel: false },
-    { id: 'WP2', key: 'implementation', title: 'implementation', parallel: ['normal', 'risky', 'large'].includes(scale) },
-    { id: 'WP3', key: 'verification', title: 'verification', parallel: false },
-    { id: 'WP4', key: 'release', title: 'release', parallel: false },
-  ];
-}
-
-function defaultExecutionUnits(scale: string, owners: { orchestratorId: string; qaAgentId: string }): ExecutionUnit[] {
-  if (['normal', 'risky', 'large'].includes(scale)) {
-    return [
-      { id: 'U1', title: 'spec confirmation', kind: 'planning', owner: owners.orchestratorId, workPackage: 'planning', dependsOn: [], parallel: false, status: 'OPEN', dod: 'scope / constraints / edge cases fixed' },
-      { id: 'U2', title: 'implementation planning / work package split', kind: 'planning', owner: owners.orchestratorId, workPackage: 'planning', dependsOn: ['U1'], parallel: false, status: 'OPEN', dod: 'execution units and work packages fixed' },
-      { id: 'U3', title: 'implementation slices', kind: 'implementation', owner: owners.orchestratorId, workPackage: 'implementation', dependsOn: ['U2'], parallel: true, status: 'OPEN', dod: 'required work packages complete' },
-      { id: 'U4', title: 'qa / regression', kind: 'verification', owner: owners.qaAgentId, workPackage: 'verification', dependsOn: ['U3'], parallel: false, status: 'OPEN', dod: 'qa evidence attached' },
-      { id: 'U5', title: 'report / deploy / wrap-up', kind: 'reporting', owner: owners.orchestratorId, workPackage: 'release', dependsOn: ['U4'], parallel: false, status: 'OPEN', dod: 'final report prepared and deployment decision recorded' },
-    ];
-  }
-  return [
-    { id: 'U1', title: 'spec confirmation', kind: 'planning', owner: owners.orchestratorId, workPackage: 'planning', dependsOn: [], parallel: false, status: 'OPEN', dod: 'scope / constraints / edge cases fixed' },
-    { id: 'U2', title: 'implementation slice', kind: 'implementation', owner: owners.orchestratorId, workPackage: 'implementation', dependsOn: ['U1'], parallel: false, status: 'OPEN', dod: 'main implementation slice complete' },
-    { id: 'U3', title: 'qa / regression', kind: 'verification', owner: owners.qaAgentId, workPackage: 'verification', dependsOn: ['U2'], parallel: false, status: 'OPEN', dod: 'qa evidence attached' },
-  ];
+function deterministicCommandId(taskId: string, payload: unknown): string {
+  return digestValue({
+    schemaVersion: 1,
+    scope: 'zigrix-dispatch',
+    operation: 'CREATE_TASK',
+    taskId,
+    expectedRevision: 0,
+    payload,
+  });
 }
 
 export function dispatchTask(paths: ZigrixPaths, config: ZigrixConfig, params: {
@@ -179,88 +173,148 @@ export function dispatchTask(paths: ZigrixPaths, config: ZigrixConfig, params: {
   projectDir?: string;
   requestedBy?: string;
   constraints?: string;
+  taskId?: string;
 }): Record<string, unknown> {
   ensureBaseState(paths);
 
   const selection = resolveAgentSelection(config, params.scale);
   const projectDir = resolveConfiguredProjectDir(config, params.projectDir);
-
-  const task = createTask(paths, {
+  const taskId = params.taskId ?? nextTaskId(paths);
+  const createPayload = {
+    taskId,
     title: params.title,
     description: params.description,
     scale: params.scale,
     requiredAgents: [...selection.requiredAgents],
-    projectDir,
-    requestedBy: params.requestedBy,
+    reviewPolicy: {
+      qa: { required: true, agentId: selection.qaAgentId },
+      security: {
+        required: selection.securityAgentIds.length > 0,
+        agentIds: [...selection.securityAgentIds],
+      },
+    },
+    ...(projectDir ? { projectDir } : {}),
+    ...(params.requestedBy ? { requestedBy: params.requestedBy } : {}),
+  };
+  const commandId = deterministicCommandId(taskId, createPayload);
+  const created = createTask(paths, {
+    commandId,
+    ...createPayload,
   });
+  if (!created.ok) {
+    return {
+      ok: false,
+      taskId,
+      operation: 'CREATE_TASK',
+      outcome: created.outcome,
+      error: created.error,
+      snapshotUnchanged: created.snapshotUnchanged,
+      failedStepSnapshotUnchanged: created.snapshotUnchanged,
+      partialCommit: !created.snapshotUnchanged,
+      ...(created.receipt ? { receipt: created.receipt } : {}),
+      ...(created.pending ? {
+        pending: created.pending,
+        recoveryAction: {
+          operation: 'RECOVER_COMMIT',
+          commandId: created.pending.commandId,
+        },
+      } : {}),
+    };
+  }
+  try {
 
-  task.selectedAgents = [...selection.requiredAgents];
-  task.workPackages = defaultWorkPackages(params.scale);
-  task.executionUnits = defaultExecutionUnits(params.scale, {
-    orchestratorId: selection.orchestratorId,
-    qaAgentId: selection.qaAgentId,
-  });
-  task.baselineRequiredAgents = [...selection.requiredAgents];
-  task.candidateAgents = [...selection.candidateAgents];
-  task.requiredRoles = [...selection.requiredRoles];
-  task.optionalRoles = [...selection.optionalRoles];
-  task.roleAgentMap = selection.roleAgentMap;
-  task.orchestratorId = selection.orchestratorId;
-  task.qaAgentId = selection.qaAgentId;
-  saveTask(paths, task);
-
-  const taskPaths = resolveTaskPaths(paths, task.taskId);
-  const promptPath = path.join(paths.promptsDir, `${task.taskId}-dispatch.md`);
-  const orchestratorLabel = buildSpawnLabel(task.taskId, selection.orchestratorId);
-  const orchestratorPrompt = composeOrchestratorPrompt({
-    paths,
-    task,
-    orchestratorId: selection.orchestratorId,
-    qaAgentId: selection.qaAgentId,
-    promptPath,
-    specPath: taskPaths.specPath,
-    metaPath: taskPaths.metaPath,
-    projectDir: projectDir ?? null,
-    constraints: params.constraints,
-  });
-  fs.writeFileSync(promptPath, `${orchestratorPrompt}\n`, 'utf8');
-
-  appendEvent(paths.eventsFile, {
-    event: 'task_dispatched',
-    taskId: task.taskId,
-    phase: 'dispatch',
-    actor: 'zigrix',
-    status: 'OPEN',
-    payload: {
-      scale: task.scale,
+    const task: ZigrixTask = {
+      ...created.snapshot,
+      requiredAgents: [...created.snapshot.requiredAgents],
+      units: [...created.snapshot.units],
+      requests: [...created.snapshot.requests],
+      workerSessions: {},
+      selectedAgents: [...selection.requiredAgents],
+      baselineRequiredAgents: [...selection.requiredAgents],
+      candidateAgents: [...selection.candidateAgents],
+      requiredRoles: [...selection.requiredRoles],
+      optionalRoles: [...selection.optionalRoles],
+      roleAgentMap: selection.roleAgentMap,
       orchestratorId: selection.orchestratorId,
+      qaAgentId: selection.qaAgentId,
+    };
+    const taskPaths = resolveTaskPaths(paths, taskId);
+    const promptPath = path.join(paths.promptsDir, `${taskId}-dispatch.md`);
+    const orchestratorLabel = buildSpawnLabel(taskId, selection.orchestratorId);
+    const orchestratorPrompt = composeOrchestratorPrompt({
+      paths,
+      task,
+      orchestratorId: selection.orchestratorId,
+      qaAgentId: selection.qaAgentId,
+      promptPath,
+      specPath: taskPaths.specPath,
+      metaPath: taskPaths.metaPath,
+      projectDir: projectDir ?? null,
+      constraints: params.constraints,
+    });
+    fs.mkdirSync(path.dirname(promptPath), { recursive: true });
+    fs.writeFileSync(promptPath, `${orchestratorPrompt}\n`, 'utf8');
+
+    return {
+      ok: true,
+      taskId,
+      title: task.title,
+      scale: task.scale,
+      status: created.snapshot.status,
+      revision: created.snapshot.revision,
+      commandId,
+      outcome: created.outcome,
+      receipt: created.receipt,
+      orchestratorId: selection.orchestratorId,
+      qaAgentId: selection.qaAgentId,
+      reviewPolicy: created.snapshot.reviewPolicy,
       baselineRequiredAgents: selection.requiredAgents,
       candidateAgents: selection.candidateAgents,
       requiredRoles: selection.requiredRoles,
       optionalRoles: selection.optionalRoles,
       roleAgentMap: selection.roleAgentMap,
+      specPath: taskPaths.specPath,
+      metaPath: taskPaths.metaPath,
+      promptPath,
+      orchestratorPrompt,
+      orchestratorLabel,
       projectDir: projectDir ?? null,
-    },
-  });
-  rebuildIndex(paths);
-
-  return {
-    ok: true,
-    taskId: task.taskId,
-    title: task.title,
-    scale: task.scale,
-    orchestratorId: selection.orchestratorId,
-    qaAgentId: selection.qaAgentId,
-    baselineRequiredAgents: selection.requiredAgents,
-    candidateAgents: selection.candidateAgents,
-    requiredRoles: selection.requiredRoles,
-    optionalRoles: selection.optionalRoles,
-    roleAgentMap: selection.roleAgentMap,
-    specPath: taskPaths.specPath,
-    metaPath: taskPaths.metaPath,
-    promptPath,
-    orchestratorPrompt,
-    orchestratorLabel,
-    projectDir: projectDir ?? null,
-  };
+      bindingRequired: true,
+      nextAction: {
+        operation: 'BIND_ORCHESTRATOR',
+        agentId: selection.orchestratorId,
+        expectedRevision: created.snapshot.revision,
+        eligibleAgentIds: selection.requiredAgents,
+        requiredIdentity: ['sessionKey', 'sessionId'],
+      },
+    };
+  } catch (error) {
+    const taskPaths = resolveTaskPaths(paths, taskId);
+    return {
+      ok: false,
+      taskId,
+      operation: 'MATERIALIZE_DISPATCH_PROMPT',
+      outcome: 'failed',
+      error: {
+        code: 'prompt_materialization_failed',
+        message: error instanceof Error ? error.message : String(error),
+      },
+      snapshotUnchanged: false,
+      failedStepSnapshotUnchanged: true,
+      partialCommit: true,
+      committedReceipt: created.receipt,
+      committedTask: {
+        taskId,
+        status: created.snapshot.status,
+        revision: created.snapshot.revision,
+        metaPath: taskPaths.metaPath,
+        specPath: taskPaths.specPath,
+      },
+      recoveryAction: {
+        operation: 'MATERIALIZE_DISPATCH_PROMPT',
+        promptPath: path.join(paths.promptsDir, `${taskId}-dispatch.md`),
+        retrySafe: true,
+      },
+    };
+  }
 }

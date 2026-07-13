@@ -1,7 +1,7 @@
 ---
 name: zigrix-main-agent-guide
-version: 0.3.0
-description: Main-agent-only guide for Zigrix CLI (task issuance, orchestrator spawn, `/oz` handoff guard, dashboard, and path resolution). Never use this skill as orchestrator/worker runtime instruction.
+version: 0.4.0
+description: Main-agent-only guide for Zigrix Task creation, orchestrator binding, lifecycle handoff, dashboard, and path resolution. Never use this skill as orchestrator/worker runtime instruction.
 metadata:
   openclaw:
     requires:
@@ -16,148 +16,102 @@ metadata:
 
 이 스킬은 **main agent 전용**이다.
 
-- 허용 주체: 사용자 요청을 받아 `dispatch/spawn/report`를 수행하는 **main agent**
-- 금지 주체: orchestrator/worker runtime 세션(역할 워커 세션 전반)
+- main agent는 사용자 요청을 Task로 만들고, 오케스트레이터를 spawn한 뒤 실제 세션을 Task에 바인딩한다.
+- 바인딩 이후 top-level transition과 워커 관리는 **저장된 orchestrator binding**만 수행한다.
+- orchestrator/worker runtime 세션은 이 스킬을 런타임 규칙으로 사용하지 않는다.
 
-오케스트레이터/워커는 이 스킬을 런타임 규칙으로 사용하지 않는다.  
-오케스트레이터/워커의 canonical instruction은 `zigrix/rules/defaults/*` + dispatch/worker overlay prompt다.
+오케스트레이터/워커의 canonical instruction은 `zigrix/rules/defaults/*`와 해당 dispatch/worker overlay prompt다. 호출자가 `role: orchestrator`라고 주장하거나 로컬 설정에 같은 agent id가 있다는 사실은 권한이 아니다.
 
 ## 1) 기본 명령
 
 ```bash
-# 초기 설정
 zigrix onboard --yes --json
-
-# 환경/설정 점검
 zigrix doctor
 zigrix config validate --json
 zigrix agent list --json
-
-# 대시보드 실행
 zigrix dashboard --port 5173
 ```
 
-## 2) 태스크 발급 흐름 (권장)
+자동화에서는 JSON 출력을 우선 사용한다. 새 lifecycle command의 transport별 flag가 확정되지 않은 경우 `zigrix task <command>`의 command name과 typed payload contract를 따르고 임의 alias나 누락 필드 추론을 만들지 않는다.
 
-`task create`보다 `task dispatch`를 우선 사용한다.
+## 2) 권한이 포함된 표준 lifecycle
 
-```bash
-zigrix task dispatch \
-  --title "Implement X" \
-  --description "..." \
-  --scale normal \
-  --json
-```
+순서는 다음과 같이 고정된다.
 
-기본적으로는 `workspace.projectsBaseDir` 설정값을 따르므로, 메인 에이전트는 보통 `--project-dir`를 붙이지 않는다.
-`--project-dir`는 기존 프로젝트를 이어받거나 기본 경로를 명시적으로 override해야 할 때만 사용한다.
+| 단계 | Stable command | 실행 권한과 결과 |
+|---|---|---|
+| CREATE | `zigrix task create-task` / `CREATE_TASK` | bootstrap composition이 revision 0의 `OPEN` snapshot을 만든다. |
+| BIND | `zigrix task bind-orchestrator` / `BIND_ORCHESTRATOR` | main agent가 spawn에서 반환된 실제 agent/session/sessionId를 저장한다. |
+| START | `zigrix task start` / `START` | exact stored orchestrator가 Task를 시작한다. |
+| PREPARE | `zigrix task prepare-worker` / `PREPARE_WORKER` | stored orchestrator가 unit의 새 assignment epoch를 준비한다. |
+| REGISTER | `zigrix task register-worker` / `REGISTER_WORKER` | stored orchestrator가 실제 worker session/run/unit을 그 epoch에 활성화한다. |
+| SUBMIT | `zigrix task submit-unit-result` / `SUBMIT_UNIT_RESULT` | exact bound worker가 자기 active task/agent/session/sessionId/run/unit/assignment epoch의 결과만 제출한다. |
+| APPROVE/REJECT | `zigrix task approve-unit-result` 또는 `zigrix task reject-unit-result` | stored orchestrator가 exact submission id/digest/artifact를 판정한다. |
+| FINALIZE | `zigrix task finalize` / `FINALIZE` | 모든 required unit의 승인 결과와 readiness guard를 확인한 stored orchestrator만 실행한다. |
+| REPORT | `zigrix task report` / `REPORT` | stored orchestrator가 `DONE_PENDING_REPORT` Task를 보고한다. |
 
-디스패치 결과에서 확인하고 다음 에이전트에 전달할 핵심 필드:
-- `taskId`
-- `orchestratorId`
-- `qaAgentId`
-- `baselineRequiredAgents`
-- `candidateAgents`
-- `orchestratorPrompt`
-- `orchestratorLabel`
-- `specPath` — resolved absolute path to spec markdown
-- `metaPath` — resolved absolute path to metadata JSON
-- `promptPath` — resolved absolute path to dispatch prompt
-- `projectDir` — resolved project directory
+`SUBMIT_UNIT_RESULT`는 worker의 bound unit result 제출일 뿐 top-level 완료가 아니다. worker session 종료, ownership, evidence 파일 존재만으로 unit 승인이나 Task 완료를 추론하지 않는다.
 
-## 3) 오케스트레이터 spawn 패턴
+## 3) 오케스트레이터 spawn과 binding
 
-디스패치 응답의 `orchestratorPrompt`를 오케스트레이터 에이전트에게 전달한다.
+CREATE 결과와 composition layer가 만든 orchestrator prompt를 사용해 오케스트레이터를 spawn한다.
 
 ```text
 sessions_spawn(
-  agentId: <orchestratorId>,
-  label: <dispatchResult.orchestratorLabel>,
-  cwd: <dispatchResult.projectDir>,
-  task: <dispatchResult.orchestratorPrompt>
+  agentId: <selectedOrchestratorId>,
+  label: <orchestratorLabel>,
+  cwd: <resolvedProjectDir>,
+  task: <orchestratorPrompt>
 )
 ```
 
-spawn 직후 main agent는 반환된 실제 세션 ref를 즉시 바인딩한다.
+spawn 성공 직후 main agent는 반환된 실제 `sessionKey`와 `sessionId`를 `BIND_ORCHESTRATOR` payload에 넣는다. 저장된 binding은 `agentId`, `sessionKey`, `sessionId`, `bindingEpoch`가 모두 정확히 일치해야 하며, 이후 `START`, worker prepare/register, result approval/rejection, `FINALIZE`, `REPORT`에도 이 principal을 사용한다.
 
-```bash
-zigrix task bind-orchestrator --task-id <taskId> --agent-id <orchestratorId> --session-key <childSessionKey> --session-id <childSessionId> --json
-```
-
-오케스트레이터는 이후 워커를 `zigrix worker prepare/register/complete` 체인으로 관리한다.
+main agent는 binding 이후 자신이 `START`, `FINALIZE`, `REPORT`를 대신 호출하지 않는다. 오케스트레이터 spawn 또는 binding이 실패하면 실패를 보고하고 로컬 직접 구현으로 우회하지 않는다.
 
 ### `/oz` and delegation guard
 
-`/oz` skill 또는 자연어 위임 라우팅이 현재 턴을 **delegate** 로 판정했다면, 메인 에이전트는 실행자가 아니라 **router** 다.
+`/oz` 또는 자연어 위임 라우팅이 현재 턴을 **delegate**로 판정하면 main agent는 실행자가 아니라 router다.
 
-이 경우:
-- 허용: `zigrix task dispatch`, dispatch 결과 확인, `sessions_spawn`, 상태/실패 보고
-- 금지: 직접 구현, 직접 파일 수정으로 우회, direct fallback
-- dispatch/spawn 실패 시: 실패를 보고하고 중단
+- 허용: CREATE, orchestrator spawn, BIND, read-only status/events 확인, 실패 보고
+- 금지: 직접 구현, 직접 파일 수정 우회, worker 결과 대리 제출, orchestrator transition 대리 실행
+- create/spawn/bind 실패 시: 실패를 보고하고 중단
 
-즉, Zigrix handoff가 시작된 이후에는 메인 에이전트가 로컬 직접 작업으로 대체하지 않는다.
+## 4) Command identity, revision, recovery
 
-## 4) 워커/검증/최종 보고 체인
+모든 mutation은 schema version, deterministic command id, payload digest, expected revision을 포함한다.
 
-```bash
-# 워커 준비 (returns promptPath, specPath, metaPath, projectDir, spawnLabel)
-zigrix worker prepare --task-id <taskId> --agent-id <agentId> --description "..." --json
+- latest authoritative metadata revision을 기준으로 command를 구성한다.
+- 성공 응답 또는 같은 receipt를 받기 전에는 command id와 payload를 바꾸지 않는다.
+- 같은 command id와 같은 payload의 재시도만 idempotent recovery다.
+- 같은 id에 다른 payload는 `command_id_collision`, pending 중 다른 command는 `pending_commit_conflict`다.
+- `recoverable_in_doubt`에서는 `snapshotUnchanged:false`로 간주하고 원래 command id/payload로 복구한다. metadata, audit, evidence, index를 직접 고치거나 새 command로 추월하지 않는다.
 
-# 워커 세션 등록
-zigrix worker register --task-id <taskId> --agent-id <agentId> --session-key <sessionKey> --label <spawnLabel> --project-dir <projectDir> --run-id <runId> --json
+## 5) Cancel/stale는 request-only
 
-# 참고: 여기서의 --project-dir 는 dispatch/prepare 응답으로 이미 resolve된 값을 그대로 전달하는 worker registration 인자다.
-# task dispatch 기본 패턴과는 다르게, register 단계에서는 유지한다.
+operator cancel/block 의도는 `zigrix task block-request` / `BLOCK_REQUEST`, system stale 진단은 `zigrix task stale-detected` / `STALE_DETECTED`로 기록한다. 둘 다 Task status나 revision을 바꾸지 않는다.
 
-# 워커 완료
-zigrix worker complete --task-id <taskId> --agent-id <agentId> --session-key <sessionKey> --run-id <runId> --json
+stored orchestrator만 `ACK_BLOCK_REQUEST`로 실제 `BLOCK` transition을 합성하거나 `REJECT_BLOCK_REQUEST`로 요청을 기각한다. 오케스트레이터가 응답하지 않으면 요청은 unresolved 상태와 `orchestrator_action_required`로 남는다. 직접 stale 적용, timeout 권한 승격, raw status 수정은 금지한다.
 
-# evidence 수집 (returns evidencePath)
-zigrix evidence collect --task-id <taskId> --agent-id <agentId> --summary "..." --json
+## 6) 경로와 상태 확인
 
-# evidence 머지 (returns mergedPath)
-zigrix evidence merge --task-id <taskId> --require-qa --json
-
-# 최종화
-zigrix task finalize <taskId> --auto-report --json
-```
-
-## 5) 경로 해석이 필요할 때
-
-CLI JSON 응답의 resolved path 필드를 우선 사용한다. 런타임 디렉토리만 필요하면:
+CLI JSON 응답의 resolved path를 우선 사용한다. bare symbolic key(`paths.tasksDir`, `workspace.projectsBaseDir`)를 파일 경로처럼 직접 쓰지 않는다.
 
 ```bash
+zigrix task status <taskId> --json
+zigrix task events <taskId> --json
 zigrix path get tasksDir --json
 zigrix path get workspace.projectsBaseDir --json
 zigrix path list --json
 ```
 
-bare symbolic key(`paths.tasksDir`, `workspace.projectsBaseDir`)를 파일 경로처럼 직접 쓰지 않는다.
+대시보드와 status에서 다음을 확인한다.
 
-## 6) 대시보드 사용 포인트
+- top-level 상태: `OPEN` → `IN_PROGRESS` → `DONE_PENDING_REPORT` → `REPORTED` 또는 orchestrator-authorized `BLOCKED`
+- stored orchestrator binding과 binding epoch
+- unit별 current assignment epoch와 worker session binding
+- submitted result와 orchestrator approval/rejection
+- unresolved block/stale request와 `orchestrator_action_required`
+- `pendingCommit` 및 in-doubt recovery 정보
 
-대시보드에서 확인:
-- Task 상태 (OPEN → IN_PROGRESS → REPORTED)
-- 워커 세션 매핑
-- 이벤트 로그
-- Conversation/증적 추적
-
-문제 상황 디버깅 순서:
-1. `zigrix task status <taskId> --json`
-2. `zigrix task events <taskId> --json`
-3. `zigrix evidence merge --task-id <taskId> --require-qa --json`
-
-## 7) Standard CLI chain
-
-| Step | Command | Key resolved path fields |
-|------|---------|--------------------------|
-| Dispatch | `zigrix task dispatch` | `specPath`, `metaPath`, `promptPath`, `projectDir`, `orchestratorLabel` |
-| Start | `zigrix task start` | |
-| Worker prepare | `zigrix worker prepare` | `promptPath`, `specPath`, `metaPath`, `projectDir`, `spawnLabel` |
-| Worker register | `zigrix worker register` | |
-| Worker complete | `zigrix worker complete` | |
-| Evidence collect | `zigrix evidence collect` | `evidencePath` |
-| Evidence merge | `zigrix evidence merge` | `mergedPath` |
-| Finalize | `zigrix task finalize` | |
-
-- JSON 출력(`--json`)을 기본으로 파이프라인에서 파싱
+Task metadata snapshot이 source of truth다. `tasks.jsonl`은 audit diagnostic, `index.json`은 rebuildable projection이며 어느 쪽도 snapshot을 덮어쓰지 않는다.

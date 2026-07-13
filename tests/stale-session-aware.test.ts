@@ -34,102 +34,180 @@ function readTaskMeta(tmpRoot: string, taskId: string): Record<string, unknown> 
   return JSON.parse(fs.readFileSync(metaPath, 'utf8')) as Record<string, unknown>;
 }
 
-function writeTaskMeta(tmpRoot: string, taskId: string, patch: Record<string, unknown>): void {
-  const metaPath = path.join(tmpRoot, '.zigrix', 'tasks', `${taskId}.meta.json`);
-  const current = readTaskMeta(tmpRoot, taskId);
-  fs.writeFileSync(metaPath, `${JSON.stringify({ ...current, ...patch }, null, 2)}\n`, 'utf8');
-}
+type InProgressTask = {
+  taskId: string;
+  revision: number;
+  orchestratorSessionKey: string;
+  orchestratorSessionId: string;
+};
 
-function createInProgressTask(tmpRoot: string, env: NodeJS.ProcessEnv): string {
+function createInProgressTask(
+  tmpRoot: string,
+  env: NodeJS.ProcessEnv,
+  sessionId = 'stale-orchestrator',
+): InProgressTask {
   runCli(['onboard', '--yes', '--json'], env);
-  const createdRaw = runCli(['task', 'create', '--title', 'Stale task', '--description', 'stale detection test', '--required-agent', 'qa-main', '--json'], env);
-  const created = JSON.parse(createdRaw) as { taskId: string };
-  runCli(['task', 'start', created.taskId, '--json'], env);
-  return created.taskId;
+  const created = JSON.parse(runCli([
+    'task', 'create',
+    '--title', 'Stale task',
+    '--description', 'stale detection test',
+    '--required-agent', 'qa-main',
+    '--json',
+  ], env)) as { snapshot: { taskId: string; revision: number } };
+  const taskId = created.snapshot.taskId;
+  const orchestratorSessionKey = `agent:orch-main:subagent:${sessionId}`;
+  const bound = JSON.parse(runCli([
+    'task', 'bind-orchestrator',
+    '--task-id', taskId,
+    '--command-id', `${taskId}-bind`,
+    '--expected-revision', String(created.snapshot.revision),
+    '--agent-id', 'orch-main',
+    '--session-key', orchestratorSessionKey,
+    '--session-id', sessionId,
+    '--json',
+  ], env)) as { snapshot: { revision: number } };
+  const started = JSON.parse(runCli([
+    'task', 'start', taskId,
+    '--command-id', `${taskId}-start`,
+    '--expected-revision', String(bound.snapshot.revision),
+    '--orchestrator-agent-id', 'orch-main',
+    '--orchestrator-session-key', orchestratorSessionKey,
+    '--orchestrator-session-id', sessionId,
+    '--orchestrator-binding-epoch', '1',
+    '--json',
+  ], env)) as { snapshot: { revision: number } };
+  return {
+    taskId,
+    revision: started.snapshot.revision,
+    orchestratorSessionKey,
+    orchestratorSessionId: sessionId,
+  };
 }
 
 describe('session-aware stale policy', () => {
-  it('blocks deleted sessions immediately with session_dead reason', () => {
+  it('records a deleted session as request-only until the orchestrator acknowledges it', () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'zigrix-stale-dead-'));
     const openclawHome = setupOpenClawConfig(tmpRoot);
     const env = { ...process.env, HOME: tmpRoot, OPENCLAW_HOME: openclawHome };
-    const taskId = createInProgressTask(tmpRoot, env);
     const sessionId = 'dead-session-001';
-    const sessionsDir = path.join(openclawHome, 'agents', 'qa-main', 'sessions');
+    const task = createInProgressTask(tmpRoot, env, sessionId);
+    const sessionsDir = path.join(openclawHome, 'agents', 'orch-main', 'sessions');
     fs.mkdirSync(sessionsDir, { recursive: true });
     fs.writeFileSync(path.join(sessionsDir, `${sessionId}.jsonl.deleted.20260410T000000Z`), '');
 
-    writeTaskMeta(tmpRoot, taskId, {
-      updatedAt: new Date().toISOString(),
-      workerSessions: {
-        'qa-main': {
-          status: 'dispatched',
-          sessionKey: `agent:qa-main:subagent:${sessionId}`,
-          sessionId,
-          runId: 'run-dead-001',
-        },
-      },
-    });
-
-    const previewRaw = runCli(['task', 'stale', '--hours', '24', '--json'], env);
-    const preview = JSON.parse(previewRaw) as { count: number; tasks: Array<{ reasonCode: string; reportLine: string }> };
+    const preview = JSON.parse(runCli(['task', 'stale', '--hours', '24', '--json'], env)) as {
+      count: number;
+      tasks: Array<{ reasonCode: string; reportLine: string }>;
+    };
     expect(preview.count).toBe(1);
     expect(preview.tasks[0]?.reasonCode).toBe('session_dead');
     expect(preview.tasks[0]?.reportLine).toContain('session_dead');
 
-    const applyRaw = runCli(['task', 'stale', '--hours', '24', '--apply', '--json'], env);
-    const applied = JSON.parse(applyRaw) as { count: number; changed: Array<{ reasonCode: string; nextAction: string; resumeHint: string }> };
-    expect(applied.count).toBe(1);
-    expect(applied.changed[0]?.reasonCode).toBe('session_dead');
-    expect(applied.changed[0]?.nextAction).toContain('respawn');
-    expect(applied.changed[0]?.resumeHint).toContain('session key/sessionId');
+    const applied = JSON.parse(runCli(['task', 'stale', '--hours', '24', '--apply', '--json'], env)) as {
+      requestOnly: boolean;
+      count: number;
+      changed: Array<{
+        requestOnly: boolean;
+        result: { ok: boolean; snapshot: { status: string; revision: number } };
+      }>;
+    };
+    expect(applied).toMatchObject({
+      requestOnly: true,
+      count: 1,
+      changed: [{
+        requestOnly: true,
+        result: { ok: true, snapshot: { status: 'IN_PROGRESS', revision: task.revision } },
+      }],
+    });
+    expect(readTaskMeta(tmpRoot, task.taskId)).toMatchObject({
+      status: 'IN_PROGRESS',
+      revision: task.revision,
+    });
 
-    const meta = readTaskMeta(tmpRoot, taskId) as { status: string; staleReason: string; nextAction: string; resumeHint: string };
-    expect(meta.status).toBe('BLOCKED');
-    expect(meta.staleReason).toBe('session_dead');
-    expect(meta.nextAction).toContain('respawn');
-    expect(meta.resumeHint).toContain('session key/sessionId');
+    const requestResult = JSON.parse(runCli(['task', 'requests', task.taskId, '--json'], env)) as {
+      requests: Array<{
+        requestId: string;
+        kind: string;
+        reason: string;
+        diagnostic: { reasonCode: string; nextAction: string; resumeHint: string };
+      }>;
+    };
+    expect(requestResult.requests).toHaveLength(1);
+    const request = requestResult.requests[0];
+    expect(request).toMatchObject({
+      kind: 'STALE_DETECTED',
+      reason: 'session_dead',
+      diagnostic: { reasonCode: 'session_dead' },
+    });
+    expect(request.diagnostic.nextAction).toContain('respawn');
+    expect(request.diagnostic.resumeHint).toContain('exact session binding');
+
+    const acknowledged = JSON.parse(runCli([
+      'task', 'ack-block-request', task.taskId,
+      '--command-id', `${task.taskId}-ack-stale`,
+      '--expected-revision', String(task.revision),
+      '--request-id', request.requestId,
+      '--orchestrator-agent-id', 'orch-main',
+      '--orchestrator-session-key', task.orchestratorSessionKey,
+      '--orchestrator-session-id', task.orchestratorSessionId,
+      '--orchestrator-binding-epoch', '1',
+      '--json',
+    ], env)) as { snapshot: { status: string; revision: number } };
+    expect(acknowledged.snapshot).toMatchObject({
+      status: 'BLOCKED',
+      revision: task.revision + 1,
+    });
   });
 
-  it('surfaces missing session mapping for timed-out tasks', () => {
+  it('keeps exact but missing session files on timeout-only detection', () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'zigrix-stale-mapping-'));
     const openclawHome = setupOpenClawConfig(tmpRoot);
     const env = { ...process.env, HOME: tmpRoot, OPENCLAW_HOME: openclawHome };
-    const taskId = createInProgressTask(tmpRoot, env);
+    const task = createInProgressTask(tmpRoot, env, 'mapped-but-absent');
 
-    writeTaskMeta(tmpRoot, taskId, {
-      updatedAt: new Date(Date.now() - 48 * 3600 * 1000).toISOString(),
-      workerSessions: {
-        'qa-main': {
-          status: 'dispatched',
-          sessionKey: 'unmapped-session-key',
-          runId: 'run-map-001',
-        },
-      },
-    });
-
-    const previewRaw = runCli(['task', 'stale', '--hours', '24', '--json'], env);
-    const preview = JSON.parse(previewRaw) as { count: number; tasks: Array<{ reasonCode: string; sessions: Array<{ reason: string | null }> }> };
+    const preview = JSON.parse(runCli(['task', 'stale', '--hours', '0', '--json'], env)) as {
+      count: number;
+      tasks: Array<{
+        reasonCode: string;
+        sessions: Array<{ mappingSource: string; state: string; reason: string | null }>;
+      }>;
+    };
     expect(preview.count).toBe(1);
-    expect(preview.tasks[0]?.reasonCode).toBe('missing_session_mapping');
-    expect(preview.tasks[0]?.sessions[0]?.reason).toBe('missing_session_mapping');
+    expect(preview.tasks[0]?.reasonCode).toBe('stale_timeout');
+    expect(preview.tasks[0]?.sessions[0]).toMatchObject({
+      mappingSource: 'explicit',
+      state: 'missing',
+      reason: null,
+    });
   });
 
-  it('keeps timeout-only tasks on stale_timeout reason', () => {
+  it('records timeout detection without changing the top-level status', () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'zigrix-stale-timeout-'));
     const openclawHome = setupOpenClawConfig(tmpRoot);
     const env = { ...process.env, HOME: tmpRoot, OPENCLAW_HOME: openclawHome };
-    const taskId = createInProgressTask(tmpRoot, env);
+    const task = createInProgressTask(tmpRoot, env);
 
-    writeTaskMeta(tmpRoot, taskId, {
-      updatedAt: new Date(Date.now() - 48 * 3600 * 1000).toISOString(),
-      workerSessions: {},
+    const applied = JSON.parse(runCli([
+      'task', 'stale', '--hours', '0', '--apply', '--json',
+    ], env)) as {
+      requestOnly: boolean;
+      changed: Array<{ result: { snapshot: { status: string; revision: number } } }>;
+    };
+    expect(applied.requestOnly).toBe(true);
+    expect(applied.changed[0]?.result.snapshot).toMatchObject({
+      status: 'IN_PROGRESS',
+      revision: task.revision,
     });
 
-    const previewRaw = runCli(['task', 'stale', '--hours', '24', '--json'], env);
-    const preview = JSON.parse(previewRaw) as { count: number; tasks: Array<{ reasonCode: string; reportLine: string }> };
-    expect(preview.count).toBe(1);
-    expect(preview.tasks[0]?.reasonCode).toBe('stale_timeout');
-    expect(preview.tasks[0]?.reportLine).toContain('stale_timeout');
+    const requests = JSON.parse(runCli(['task', 'requests', task.taskId, '--json'], env)) as {
+      requests: Array<{ kind: string; reason: string; diagnostic: { reasonCode: string } }>;
+    };
+    expect(requests.requests).toEqual([
+      expect.objectContaining({
+        kind: 'STALE_DETECTED',
+        reason: 'stale_timeout',
+        diagnostic: expect.objectContaining({ reasonCode: 'stale_timeout' }),
+      }),
+    ]);
   });
 });

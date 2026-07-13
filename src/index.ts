@@ -30,36 +30,46 @@ import { importOrchestrationState } from './migrate/import-orchestration.js';
 import { runOnboard } from './onboard.js';
 import { dispatchTask, resolveConfiguredProjectDir } from './orchestration/dispatch.js';
 import { collectEvidence, mergeEvidence } from './orchestration/evidence.js';
-import { finalizeTask } from './orchestration/finalize.js';
 import { runPipeline } from './orchestration/pipeline.js';
+import { finalizeTask } from './orchestration/finalize.js';
 import { renderReport } from './orchestration/report.js';
-import { completeWorker, prepareWorker, registerWorker } from './orchestration/worker.js';
 import { listRules, renderTemplate, validateRules, type TemplateKind } from './rules/templates.js';
 import { runWorkflow, summarizeRun } from './runner/run.js';
 import { loadRunRecord } from './runner/store.js';
 import { ensureBaseState, resolvePaths } from './state/paths.js';
 import {
   applyStalePolicy,
-  bindOrchestratorSession,
+  bindInitialOrchestrator,
   createTask,
+  executeTaskCommand,
   findStaleTasks,
+  listOperationalRequests,
   listTaskEvents,
   listTasks,
   loadTask,
+  nextTaskId,
   rebuildIndex,
   recordTaskProgress,
+  requestTaskBlock,
+  resolveBlockRequest,
+  resolveOrchestratorPrincipal,
   resolveTaskPaths,
-  updateTaskStatus,
+  resolveWorkerPrincipal,
+  type ZigrixTask,
 } from './state/tasks.js';
+import type { CommitResult, TaskMetadataV2, TaskReviewPolicy } from './state/task-model.js';
 import { verifyState } from './state/verify.js';
 import { runDashboard, DASHBOARD_DEFAULT_PORT } from './dashboard.js';
 
-const STATUS_MAP: Record<string, string> = {
-  start: 'IN_PROGRESS',
-  report: 'REPORTED',
-};
 
 function printValue(value: unknown, json = false): void {
+  if (isRecord(value) && value.ok === false) {
+    const error = isRecord(value.error) ? value.error : {};
+    process.exitCode = taskErrorExitCode(
+      typeof error.code === 'string' ? error.code : 'cli_execution_failed',
+      typeof value.outcome === 'string' ? value.outcome : undefined,
+    );
+  }
   if (json || typeof value !== 'string') {
     console.log(JSON.stringify(value, null, 2));
     return;
@@ -112,6 +122,187 @@ function requireYes(yes?: boolean, action = 'perform this action'): void {
 function loadRuntime() {
   const loaded = loadConfig();
   return { ...loaded, paths: resolvePaths(loaded.config) };
+}
+type CliOptions = Record<string, unknown>;
+
+class CliInputError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'CliInputError';
+  }
+}
+
+function parseIntegerOption(value: unknown, name: string, minimum = 0): number {
+  const parsed = typeof value === 'number' ? value : Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < minimum) {
+    throw new CliInputError('invalid_argument', `${name} must be an integer >= ${minimum}`);
+  }
+  return parsed;
+}
+
+function parseJsonOption(value: unknown, name: string): unknown {
+  if (typeof value !== 'string') throw new CliInputError('invalid_argument', `${name} is required`);
+  try {
+    return JSON.parse(value) as unknown;
+  } catch {
+    throw new CliInputError('invalid_argument', `${name} must be valid JSON`);
+  }
+}
+
+function taskErrorExitCode(code: string, outcome?: string): number {
+  if (code === 'task_not_found' || code === 'unit_not_found' || code === 'request_not_found') return 4;
+  if (
+    outcome === 'recoverable_in_doubt'
+    || outcome === 'in_doubt_conflict'
+    || outcome === 'failed'
+    || code === 'commit_recovery_required'
+    || code === 'pending_commit_conflict'
+    || code === 'in_doubt_conflict'
+    || code === 'audit_corrupt'
+    || code === 'evidence_conflict'
+    || code === 'cli_execution_failed'
+  ) return 5;
+  return 3;
+}
+
+function taskExitCode(result: CommitResult): number {
+  return result.ok ? 0 : taskErrorExitCode(result.error.code, result.outcome);
+}
+
+function writeTaskJson(payload: unknown): void {
+  process.stdout.write(`${JSON.stringify(payload)}\n`);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function writeHighLevelResult(payload: Record<string, unknown>): void {
+  if (payload.ok === false) {
+    const error = isRecord(payload.error) ? payload.error : {};
+    const code = typeof error.code === 'string' ? error.code : 'cli_execution_failed';
+    const outcome = typeof payload.outcome === 'string' ? payload.outcome : undefined;
+    process.exitCode = taskErrorExitCode(code, outcome);
+  }
+  writeTaskJson(payload);
+}
+
+function eligibleConfiguredAgentIds(config: ZigrixConfig): string[] {
+  const participants = new Set(config.agents.orchestration.participants);
+  const excluded = new Set(config.agents.orchestration.excluded);
+  const participantMode = participants.size > 0;
+  return Object.entries(config.agents.registry)
+    .filter(([agentId, agent]) =>
+      agent.enabled &&
+      !excluded.has(agentId) &&
+      (!participantMode || participants.has(agentId)))
+    .map(([agentId]) => agentId)
+    .sort();
+}
+
+function configuredOrchestratorEligibility(config: ZigrixConfig): string[] {
+  const orchestratorId = config.agents.orchestration.orchestratorId;
+  const orchestrator = config.agents.registry[orchestratorId];
+  return orchestrator?.role === 'orchestrator' &&
+    eligibleConfiguredAgentIds(config).includes(orchestratorId)
+    ? [orchestratorId]
+    : [];
+}
+
+function deriveTaskReviewPolicy(
+  config: ZigrixConfig,
+  requiredAgents: readonly string[],
+): TaskReviewPolicy {
+  const required = new Set(requiredAgents);
+  const excluded = new Set(config.agents.orchestration.excluded);
+  const trustedByRole = (role: 'qa' | 'security') => Object.entries(config.agents.registry)
+    .filter(([agentId, agent]) =>
+      required.has(agentId) &&
+      agent.enabled &&
+      !excluded.has(agentId) &&
+      agent.role === role)
+    .map(([agentId]) => agentId)
+    .sort();
+  const qaAgentId = trustedByRole('qa')[0] ?? null;
+  const securityAgentIds = trustedByRole('security');
+  return {
+    qa: { required: qaAgentId !== null, agentId: qaAgentId },
+    security: { required: securityAgentIds.length > 0, agentIds: securityAgentIds },
+  };
+}
+
+function runTypedTaskAction(action: () => CommitResult, taskId?: string): void {
+  try {
+    const result = action();
+    process.exitCode = taskExitCode(result);
+    writeTaskJson(result.ok && taskId ? { ...result, ...resolveTaskPaths(loadRuntime().paths, taskId) } : result);
+  } catch (error) {
+    const code = error instanceof CliInputError
+      ? error.code
+      : typeof error === 'object' && error && 'code' in error && typeof error.code === 'string'
+        ? error.code
+        : 'cli_execution_failed';
+    const payload = {
+      ok: false,
+      outcome: code === 'cli_execution_failed' ? 'failed' : 'rejected',
+      snapshotUnchanged: true,
+      error: { code, message: error instanceof Error ? error.message : String(error) },
+    };
+    process.exitCode = taskErrorExitCode(code);
+    writeTaskJson(payload);
+  }
+}
+
+function addOrchestratorPrincipalOptions(command: Command): Command {
+  return command
+    .requiredOption('--orchestrator-agent-id <agentId>')
+    .requiredOption('--orchestrator-session-key <sessionKey>')
+    .requiredOption('--orchestrator-session-id <sessionId>')
+    .requiredOption('--orchestrator-binding-epoch <epoch>');
+}
+function isTaskMetadataV2(snapshot: ZigrixTask): snapshot is ZigrixTask & TaskMetadataV2 {
+  return snapshot.schemaVersion === 2
+    && Number.isSafeInteger(snapshot.revision)
+    && (snapshot.revision ?? -1) >= 0
+    && Array.isArray(snapshot.units)
+    && Array.isArray(snapshot.requests);
+}
+
+function loadCliTaskSnapshot(taskId: string): ZigrixTask & TaskMetadataV2 {
+  const snapshot = loadTask(loadRuntime().paths, taskId);
+  if (!snapshot) throw new CliInputError('task_not_found', `Task ${taskId} not found`);
+  if (!isTaskMetadataV2(snapshot)) {
+    throw new CliInputError(
+      'legacy_repair_invalid',
+      `Task ${taskId} requires legacy repair before principal resolution`,
+    );
+  }
+  return snapshot;
+}
+
+function resolveCliOrchestrator(taskId: string, options: CliOptions) {
+  const snapshot = loadCliTaskSnapshot(taskId);
+  return resolveOrchestratorPrincipal(snapshot, {
+    agentId: String(options.orchestratorAgentId),
+    sessionKey: String(options.orchestratorSessionKey),
+    sessionId: String(options.orchestratorSessionId),
+    bindingEpoch: parseIntegerOption(options.orchestratorBindingEpoch, '--orchestrator-binding-epoch', 1),
+  });
+}
+
+function resolveCliWorker(taskId: string, options: CliOptions) {
+  const snapshot = loadCliTaskSnapshot(taskId);
+  return resolveWorkerPrincipal(snapshot, {
+    agentId: String(options.agentId),
+    sessionKey: String(options.sessionKey),
+    sessionId: String(options.sessionId),
+    runId: String(options.runId),
+    unitId: String(options.unitId),
+    assignmentEpoch: parseIntegerOption(options.assignmentEpoch, '--assignment-epoch', 1),
+  });
 }
 
 function resolveAgentsStateDir(config: ZigrixConfig): string | null {
@@ -203,6 +394,12 @@ const { version: pkgVersion } = JSON.parse(
 ) as { version: string };
 
 const program = new Command();
+program.exitOverride();
+program.configureOutput({
+  writeErr: (message) => {
+    if (!process.argv.includes('--json')) process.stderr.write(message);
+  },
+});
 program
   .name('zigrix')
   .description('Zigrix — multi-project parallel task orchestration CLI')
@@ -257,6 +454,7 @@ program
       silent: Boolean(options.json),
     });
     printValue(result, options.json ?? true);
+    if (result.ok === false) process.exitCode = 5;
   });
 
 // ─── configure ──────────────────────────────────────────────────────────────
@@ -288,6 +486,7 @@ program
       silent: Boolean(options.json),
     });
     printValue(result, options.json ?? true);
+    if (result.ok === false) process.exitCode = 5;
   });
 
 // ─── init (deprecated) ─────────────────────────────────────────────────────
@@ -840,9 +1039,11 @@ reset
 state
   .command('check')
   .option('--json')
-  .action((options) => {
+  .action(() => {
     const loaded = loadRuntime();
-    printValue(verifyState(loaded.paths), true);
+    const report = verifyState(loaded.paths);
+    process.exitCode = report.ok === true ? 0 : 5;
+    writeTaskJson(report);
   });
 
 state
@@ -895,11 +1096,13 @@ task
       requestedBy: options.requestedBy,
       constraints: options.constraints,
     });
-    printValue(result, true);
+    writeHighLevelResult(result);
   });
 
 task
   .command('create')
+  .option('--task-id <taskId>', 'explicit task ID; generated when omitted')
+  .option('--command-id <commandId>', 'idempotency key; derived from task ID when omitted')
   .requiredOption('--title <title>')
   .requiredOption('--description <description>')
   .option('--scale <scale>', 'simple|normal|risky|large', 'normal')
@@ -911,28 +1114,28 @@ task
   )
   .option('--project-dir <path>', 'target project directory for this task')
   .option('--requested-by <name>', 'who requested this task')
-  .option('--prefix <prefix>', 'task ID prefix (DEV|TEST)', 'DEV')
+  .option('--prefix <prefix>', 'generated task ID prefix (DEV|TEST|TASK)', 'DEV')
   .option('--json')
   .action((options) => {
     const loaded = loadRuntime();
     const projectDir = options.projectDir
       ? resolveAbsolutePath(options.projectDir)
       : resolveConfiguredProjectDir(loaded.config);
-    const created = createTask(loaded.paths, {
-      title: options.title,
-      description: options.description,
-      scale: options.scale,
-      requiredAgents: options.requiredAgent,
-      projectDir,
-      requestedBy: options.requestedBy,
-      prefix: options.prefix,
-    });
-    printValue(
-      {
-        ...created,
-        ...resolveTaskPaths(loaded.paths, created.taskId),
-      },
-      true,
+    const taskId = options.taskId ?? nextTaskId(loaded.paths, options.prefix);
+    const commandId = options.commandId ?? `create:${taskId}`;
+    runTypedTaskAction(
+      () => createTask(loaded.paths, {
+        commandId,
+        taskId,
+        title: options.title,
+        description: options.description,
+        scale: options.scale,
+        requiredAgents: options.requiredAgent,
+        reviewPolicy: deriveTaskReviewPolicy(loaded.config, options.requiredAgent),
+        projectDir,
+        ...(options.requestedBy ? { requestedBy: options.requestedBy } : {}),
+      }),
+      taskId,
     );
   });
 
@@ -944,35 +1147,52 @@ task
 task
   .command('status <taskId>')
   .option('--json')
-  .action((taskId, options) => {
+  .action((taskId) => {
     const loaded = loadRuntime();
     const payload = loadTask(loaded.paths, taskId);
-    if (!payload) throw new Error(`task not found: ${taskId}`);
-    printValue(
-      {
-        ...payload,
-        ...resolveTaskPaths(loaded.paths, taskId),
-      },
-      true,
-    );
+    if (!payload) {
+      process.exitCode = 4;
+      writeTaskJson({
+        ok: false,
+        outcome: 'rejected',
+        snapshotUnchanged: true,
+        error: { code: 'task_not_found', message: `Task ${taskId} not found` },
+      });
+      return;
+    }
+    writeTaskJson({
+      ...payload,
+      unresolvedRequests: listOperationalRequests(loaded.paths, taskId)
+        .filter((request) => !request.resolution),
+      ...resolveTaskPaths(loaded.paths, taskId),
+    });
   });
 
 task
   .command('bind-orchestrator')
   .requiredOption('--task-id <taskId>')
+  .requiredOption('--command-id <commandId>')
+  .requiredOption('--expected-revision <revision>')
   .requiredOption('--agent-id <agentId>')
   .requiredOption('--session-key <sessionKey>')
-  .option('--session-id <sessionId>')
+  .requiredOption('--session-id <sessionId>')
   .option('--json')
   .action((options) => {
-    const payload = bindOrchestratorSession(loadRuntime().paths, {
-      taskId: options.taskId,
-      agentId: options.agentId,
-      sessionKey: options.sessionKey,
-      sessionId: options.sessionId,
-    });
-    if (!payload) throw new Error(`task not found: ${options.taskId}`);
-    printValue(payload, true);
+    runTypedTaskAction(
+      () => {
+        const loaded = loadRuntime();
+        return bindInitialOrchestrator(loaded.paths, options.taskId, {
+          operation: 'BIND_ORCHESTRATOR',
+          commandId: options.commandId,
+          expectedRevision: parseIntegerOption(options.expectedRevision, '--expected-revision'),
+          agentId: options.agentId,
+          sessionKey: options.sessionKey,
+          sessionId: options.sessionId,
+          eligibleAgentIds: configuredOrchestratorEligibility(loaded.config),
+        });
+      },
+      options.taskId,
+    );
   });
 
 task
@@ -996,7 +1216,7 @@ task
       unitId: options.unitId,
       workPackage: options.workPackage,
     });
-    if (!payload) throw new Error(`task not found: ${options.taskId}`);
+    if (!payload) throw new CliInputError('task_not_found', `Task ${options.taskId} not found`);
     printValue(payload, true);
   });
 
@@ -1020,120 +1240,374 @@ task
     printValue(payload, true);
   });
 
-for (const [name, status] of Object.entries(STATUS_MAP)) {
-  task
-    .command(`${name} <taskId>`)
-    .option('--json')
-    .action((taskId, options) => {
-      const payload = updateTaskStatus(loadRuntime().paths, taskId, status);
-      if (!payload) throw new Error(`task not found: ${taskId}`);
-      printValue(payload, true);
-    });
+for (const operation of ['start', 'block', 'resume'] as const) {
+  addOrchestratorPrincipalOptions(
+    task
+      .command(`${operation} <taskId>`)
+      .requiredOption('--command-id <commandId>')
+      .requiredOption('--expected-revision <revision>')
+      .option('--reason <reason>')
+      .option('--json'),
+  ).action((taskId, options) => {
+    runTypedTaskAction(
+      () => executeTaskCommand(
+        loadRuntime().paths,
+        taskId,
+        {
+          operation: operation.toUpperCase() as 'START' | 'BLOCK' | 'RESUME',
+          commandId: options.commandId,
+          expectedRevision: parseIntegerOption(options.expectedRevision, '--expected-revision'),
+          ...(options.reason ? { reason: options.reason } : {}),
+        },
+        resolveCliOrchestrator(taskId, options),
+      ),
+      taskId,
+    );
+  });
 }
 
+addOrchestratorPrincipalOptions(
+  task
+    .command('finalize <taskId>')
+    .requiredOption('--command-id <commandId>')
+    .requiredOption('--expected-revision <revision>')
+    .option('--json'),
+).action((taskId, options) => {
+  const loaded = loadRuntime();
+  loadCliTaskSnapshot(taskId);
+  const result = finalizeTask(loaded.paths, {
+    taskId,
+    autoReport: false,
+    commandId: options.commandId,
+    expectedRevision: parseIntegerOption(options.expectedRevision, '--expected-revision'),
+    agentId: String(options.orchestratorAgentId),
+    sessionKey: String(options.orchestratorSessionKey),
+    sessionId: String(options.orchestratorSessionId),
+    bindingEpoch: parseIntegerOption(
+      options.orchestratorBindingEpoch,
+      '--orchestrator-binding-epoch',
+      1,
+    ),
+  });
+  if (!result) throw new CliInputError('task_not_found', `Task ${taskId} not found`);
+  writeHighLevelResult(result);
+});
+
+addOrchestratorPrincipalOptions(
+  task
+    .command('report <taskId>')
+    .requiredOption('--command-id <commandId>')
+    .requiredOption('--expected-revision <revision>')
+    .option('--json'),
+).action((taskId, options) => {
+  const loaded = loadRuntime();
+  loadCliTaskSnapshot(taskId);
+  const result = finalizeTask(loaded.paths, {
+    taskId,
+    autoReport: true,
+    reportCommandId: options.commandId,
+    expectedRevision: parseIntegerOption(options.expectedRevision, '--expected-revision'),
+    agentId: String(options.orchestratorAgentId),
+    sessionKey: String(options.orchestratorSessionKey),
+    sessionId: String(options.orchestratorSessionId),
+    bindingEpoch: parseIntegerOption(
+      options.orchestratorBindingEpoch,
+      '--orchestrator-binding-epoch',
+      1,
+    ),
+  });
+  if (!result) throw new CliInputError('task_not_found', `Task ${taskId} not found`);
+  writeHighLevelResult(result);
+});
+
 task
-  .command('finalize <taskId>')
-  .description('Finalize a task: merge evidence, check units, and auto-report by default')
-  .option('--no-auto-report', 'skip auto-transition to REPORTED (default: auto-report enabled)')
-  .option('--sec-issues', 'flag security issues (blocks auto-report)')
-  .option('--qa-issues', 'flag QA issues (blocks auto-report)')
+  .command('block-request <taskId>')
+  .requiredOption('--command-id <commandId>')
+  .requiredOption('--reason <reason>', 'user_cancelled|operator_blocked')
   .option('--json')
   .action((taskId, options) => {
-    const loaded = loadRuntime();
-    const result = finalizeTask(loaded.paths, {
-      taskId,
-      autoReport: options.autoReport !== false,
-      secIssues: Boolean(options.secIssues),
-      qaIssues: Boolean(options.qaIssues),
-    });
-    if (!result) throw new Error(`task not found: ${taskId}`);
-    printValue(result, true);
+    runTypedTaskAction(() => {
+      if (options.reason !== 'user_cancelled' && options.reason !== 'operator_blocked') {
+        throw new CliInputError('invalid_request_reason', '--reason must be user_cancelled or operator_blocked');
+      }
+      return requestTaskBlock(loadRuntime().paths, {
+        taskId,
+        commandId: options.commandId,
+        reason: options.reason,
+      });
+    }, taskId);
   });
+
+task
+  .command('requests <taskId>')
+  .option('--json')
+  .action((taskId) => {
+    const loaded = loadRuntime();
+    if (!loadTask(loaded.paths, taskId)) {
+      process.exitCode = 4;
+      writeTaskJson({
+        ok: false,
+        outcome: 'rejected',
+        snapshotUnchanged: true,
+        error: { code: 'task_not_found', message: `Task ${taskId} not found` },
+      });
+      return;
+    }
+    writeTaskJson({ ok: true, taskId, requests: listOperationalRequests(loaded.paths, taskId) });
+  });
+
+for (const operation of ['ack', 'reject'] as const) {
+  addOrchestratorPrincipalOptions(
+    task
+      .command(`${operation}-block-request <taskId>`)
+      .requiredOption('--command-id <commandId>')
+      .requiredOption('--expected-revision <revision>')
+      .requiredOption('--request-id <requestId>')
+      .option('--reason <reason>')
+      .option('--json'),
+  ).action((taskId, options) => {
+    runTypedTaskAction(
+      () => resolveBlockRequest(
+        loadRuntime().paths,
+        taskId,
+        {
+          operation: operation === 'ack' ? 'ACK_BLOCK_REQUEST' : 'REJECT_BLOCK_REQUEST',
+          commandId: options.commandId,
+          expectedRevision: parseIntegerOption(options.expectedRevision, '--expected-revision'),
+          requestId: options.requestId,
+          ...(options.reason ? { reason: options.reason } : {}),
+        },
+        resolveCliOrchestrator(taskId, options),
+      ),
+      taskId,
+    );
+  });
+}
 
 // ─── worker ─────────────────────────────────────────────────────────────────
 
-worker
-  .command('prepare')
-  .requiredOption('--task-id <taskId>')
-  .requiredOption('--agent-id <agentId>')
-  .requiredOption('--description <description>')
-  .option('--constraints <constraints>')
-  .option('--unit-id <unitId>')
-  .option('--work-package <workPackage>')
-  .option('--dod <dod>')
-  .option('--project-dir <path>', 'working directory for this worker')
-  .option('--json')
-  .action((options) => {
-    const runtime = loadRuntime();
-    const payload = prepareWorker(runtime.paths, runtime.config, {
-      taskId: options.taskId,
-      agentId: options.agentId,
-      description: options.description,
-      constraints: options.constraints,
-      unitId: options.unitId,
-      workPackage: options.workPackage,
-      dod: options.dod,
-      projectDir: options.projectDir,
-    });
-    if (!payload) throw new Error(`task not found: ${options.taskId}`);
-    printValue(payload, true);
-  });
+addOrchestratorPrincipalOptions(
+  worker
+    .command('prepare')
+    .requiredOption('--task-id <taskId>')
+    .requiredOption('--command-id <commandId>')
+    .requiredOption('--expected-revision <revision>')
+    .requiredOption('--unit-id <unitId>')
+    .requiredOption('--title <title>')
+    .requiredOption('--owner <owner>')
+    .requiredOption('--worker-agent-id <agentId>')
+    .requiredOption('--label <label>')
+    .requiredOption('--project-dir <path>')
+    .requiredOption('--prompt-digest <digest>')
+    .option(
+      '--eligible-agent <agentId>',
+      'repeatable',
+      (value: string, prev: string[] = []) => [...prev, value],
+      [],
+    )
+    .option('--json'),
+).action((options) => {
+  runTypedTaskAction(
+    () => executeTaskCommand(
+      loadRuntime().paths,
+      options.taskId,
+      {
+        operation: 'PREPARE_WORKER',
+        commandId: options.commandId,
+        expectedRevision: parseIntegerOption(options.expectedRevision, '--expected-revision'),
+        unitId: options.unitId,
+        title: options.title,
+        owner: options.owner,
+        eligibleAgents: options.eligibleAgent.length > 0 ? options.eligibleAgent : [options.workerAgentId],
+        agentId: options.workerAgentId,
+        label: options.label,
+        projectDir: resolveAbsolutePath(options.projectDir),
+        promptDigest: options.promptDigest,
+      },
+      resolveCliOrchestrator(options.taskId, options),
+    ),
+    options.taskId,
+  );
+});
 
-worker
-  .command('register')
-  .requiredOption('--task-id <taskId>')
-  .requiredOption('--agent-id <agentId>')
-  .requiredOption('--session-key <sessionKey>')
-  .requiredOption('--label <label>')
-  .option('--project-dir <path>', 'worker project directory from prepare response')
-  .option('--run-id <runId>')
-  .option('--session-id <sessionId>')
-  .option('--unit-id <unitId>')
-  .option('--work-package <workPackage>')
-  .option('--reason <reason>')
-  .option('--json')
-  .action((options) => {
-    const payload = registerWorker(loadRuntime().paths, {
-      taskId: options.taskId,
-      agentId: options.agentId,
-      sessionKey: options.sessionKey,
-      runId: options.runId,
-      sessionId: options.sessionId,
-      unitId: options.unitId,
-      workPackage: options.workPackage,
-      reason: options.reason,
-      label: options.label,
-      projectDir: options.projectDir,
-    });
-    if (!payload) throw new Error(`task not found: ${options.taskId}`);
-    printValue(payload, true);
-  });
+addOrchestratorPrincipalOptions(
+  worker
+    .command('register')
+    .requiredOption('--task-id <taskId>')
+    .requiredOption('--command-id <commandId>')
+    .requiredOption('--expected-revision <revision>')
+    .requiredOption('--unit-id <unitId>')
+    .requiredOption('--assignment-epoch <epoch>')
+    .requiredOption('--worker-agent-id <agentId>')
+    .requiredOption('--label <label>')
+    .requiredOption('--project-dir <path>')
+    .requiredOption('--session-key <sessionKey>')
+    .requiredOption('--session-id <sessionId>')
+    .requiredOption('--run-id <runId>')
+    .option('--json'),
+).action((options) => {
+  runTypedTaskAction(
+    () => executeTaskCommand(
+      loadRuntime().paths,
+      options.taskId,
+      {
+        operation: 'REGISTER_WORKER',
+        commandId: options.commandId,
+        expectedRevision: parseIntegerOption(options.expectedRevision, '--expected-revision'),
+        unitId: options.unitId,
+        assignmentEpoch: parseIntegerOption(options.assignmentEpoch, '--assignment-epoch', 1),
+        agentId: options.workerAgentId,
+        label: options.label,
+        projectDir: resolveAbsolutePath(options.projectDir),
+        sessionKey: options.sessionKey,
+        sessionId: options.sessionId,
+        runId: options.runId,
+      },
+      resolveCliOrchestrator(options.taskId, options),
+    ),
+    options.taskId,
+  );
+});
 
-worker
-  .command('complete')
-  .requiredOption('--task-id <taskId>')
-  .requiredOption('--agent-id <agentId>')
-  .requiredOption('--session-key <sessionKey>')
-  .requiredOption('--run-id <runId>')
-  .option('--session-id <sessionId>')
-  .option('--result <result>', 'done|blocked|skipped', 'done')
-  .option('--unit-id <unitId>')
-  .option('--work-package <workPackage>')
-  .option('--json')
-  .action((options) => {
-    const payload = completeWorker(loadRuntime().paths, {
-      taskId: options.taskId,
-      agentId: options.agentId,
-      sessionKey: options.sessionKey,
-      runId: options.runId,
-      sessionId: options.sessionId,
-      result: options.result,
-      unitId: options.unitId,
-      workPackage: options.workPackage,
+for (const operation of ['submit', 'resubmit'] as const) {
+  worker
+    .command(operation)
+    .requiredOption('--task-id <taskId>')
+    .requiredOption('--command-id <commandId>')
+    .requiredOption('--expected-revision <revision>')
+    .requiredOption('--unit-id <unitId>')
+    .requiredOption('--assignment-epoch <epoch>')
+    .requiredOption('--agent-id <agentId>')
+    .requiredOption('--session-key <sessionKey>')
+    .requiredOption('--session-id <sessionId>')
+    .requiredOption('--run-id <runId>')
+    .requiredOption('--payload <json>')
+    .option('--json')
+    .action((options) => {
+      runTypedTaskAction(
+        () => executeTaskCommand(
+          loadRuntime().paths,
+          options.taskId,
+          {
+            operation: operation === 'submit' ? 'SUBMIT_UNIT_RESULT' : 'RESUBMIT_UNIT_RESULT',
+            commandId: options.commandId,
+            expectedRevision: parseIntegerOption(options.expectedRevision, '--expected-revision'),
+            unitId: options.unitId,
+            assignmentEpoch: parseIntegerOption(options.assignmentEpoch, '--assignment-epoch', 1),
+            payload: parseJsonOption(options.payload, '--payload'),
+          },
+          resolveCliWorker(options.taskId, options),
+        ),
+        options.taskId,
+      );
     });
-    if (!payload) throw new Error(`task not found: ${options.taskId}`);
-    printValue(payload, true);
+}
+
+for (const operation of ['approve', 'reject'] as const) {
+  addOrchestratorPrincipalOptions(
+    worker
+      .command(operation)
+      .requiredOption('--task-id <taskId>')
+      .requiredOption('--command-id <commandId>')
+      .requiredOption('--expected-revision <revision>')
+      .requiredOption('--unit-id <unitId>')
+      .requiredOption('--submission-id <submissionId>')
+      .requiredOption('--digest <digest>')
+      .requiredOption('--artifact-path <path>')
+      .option('--reason <reason>')
+      .option('--json'),
+  ).action((options) => {
+    runTypedTaskAction(
+      () => executeTaskCommand(
+        loadRuntime().paths,
+        options.taskId,
+        {
+          operation: operation === 'approve' ? 'APPROVE_UNIT_RESULT' : 'REJECT_UNIT_RESULT',
+          commandId: options.commandId,
+          expectedRevision: parseIntegerOption(options.expectedRevision, '--expected-revision'),
+          unitId: options.unitId,
+          submissionId: options.submissionId,
+          digest: options.digest,
+          artifactPath: options.artifactPath,
+          ...(options.reason ? { reason: options.reason } : {}),
+        },
+        resolveCliOrchestrator(options.taskId, options),
+      ),
+      options.taskId,
+    );
   });
+}
+
+addOrchestratorPrincipalOptions(
+  worker
+    .command('expire')
+    .requiredOption('--task-id <taskId>')
+    .requiredOption('--command-id <commandId>')
+    .requiredOption('--expected-revision <revision>')
+    .requiredOption('--unit-id <unitId>')
+    .requiredOption('--assignment-epoch <epoch>')
+    .requiredOption('--reason <reason>')
+    .option('--session-diagnosis <json>')
+    .option('--json'),
+).action((options) => {
+  runTypedTaskAction(
+    () => executeTaskCommand(
+      loadRuntime().paths,
+      options.taskId,
+      {
+        operation: 'EXPIRE_ASSIGNMENT',
+        commandId: options.commandId,
+        expectedRevision: parseIntegerOption(options.expectedRevision, '--expected-revision'),
+        unitId: options.unitId,
+        assignmentEpoch: parseIntegerOption(options.assignmentEpoch, '--assignment-epoch', 1),
+        reason: options.reason,
+        ...(options.sessionDiagnosis
+          ? {
+              sessionDiagnosis: parseJsonOption(
+                options.sessionDiagnosis,
+                '--session-diagnosis',
+              ) as Record<string, unknown>,
+            }
+          : {}),
+      },
+      resolveCliOrchestrator(options.taskId, options),
+    ),
+    options.taskId,
+  );
+});
+
+addOrchestratorPrincipalOptions(
+  worker
+    .command('reassign')
+    .requiredOption('--task-id <taskId>')
+    .requiredOption('--command-id <commandId>')
+    .requiredOption('--expected-revision <revision>')
+    .requiredOption('--unit-id <unitId>')
+    .requiredOption('--worker-agent-id <agentId>')
+    .requiredOption('--label <label>')
+    .requiredOption('--project-dir <path>')
+    .requiredOption('--prompt-digest <digest>')
+    .option('--json'),
+).action((options) => {
+  runTypedTaskAction(
+    () => executeTaskCommand(
+      loadRuntime().paths,
+      options.taskId,
+      {
+        operation: 'REASSIGN_WORKER',
+        commandId: options.commandId,
+        expectedRevision: parseIntegerOption(options.expectedRevision, '--expected-revision'),
+        unitId: options.unitId,
+        agentId: options.workerAgentId,
+        label: options.label,
+        projectDir: resolveAbsolutePath(options.projectDir),
+        promptDigest: options.promptDigest,
+      },
+      resolveCliOrchestrator(options.taskId, options),
+    ),
+    options.taskId,
+  );
+});
 
 // ─── evidence ───────────────────────────────────────────────────────────────
 
@@ -1193,8 +1667,8 @@ evidence
       ),
       limit: Number(options.limit),
     });
-    if (!payload) throw new Error(`task not found: ${options.taskId}`);
-    printValue(payload, true);
+    if (!payload) throw new CliInputError('task_not_found', `Task ${options.taskId} not found`);
+    writeHighLevelResult(payload);
   });
 
 evidence
@@ -1214,8 +1688,8 @@ evidence
       requiredAgents: options.requiredAgent,
       requireQa: Boolean(options.requireQa),
     });
-    if (!payload) throw new Error(`task not found: ${options.taskId}`);
-    printValue(payload, true);
+    if (!payload) throw new CliInputError('task_not_found', `Task ${options.taskId} not found`);
+    writeHighLevelResult(payload);
   });
 
 // ─── report ─────────────────────────────────────────────────────────────────
@@ -1223,15 +1697,14 @@ evidence
 report
   .command('render')
   .requiredOption('--task-id <taskId>')
-  .option('--record-events')
   .option('--json')
   .action((options) => {
     const payload = renderReport(loadRuntime().paths, {
       taskId: options.taskId,
-      recordEvents: Boolean(options.recordEvents),
+      recordEvents: false,
     });
-    if (!payload) throw new Error(`task not found: ${options.taskId}`);
-    printValue(payload, true);
+    if (!payload) throw new CliInputError('task_not_found', `Task ${options.taskId} not found`);
+    writeHighLevelResult(payload);
   });
 
 // ─── pipeline ───────────────────────────────────────────────────────────────
@@ -1247,35 +1720,23 @@ pipeline
     (value: string, prev: string[] = []) => [...prev, value],
     [],
   )
-  .option(
-    '--evidence-summary <agentEqSummary>',
-    'repeatable',
-    (value: string, prev: string[] = []) => [...prev, value],
-    [],
-  )
-  .option(
-    '--verification-map <agentEqDodEqTest>',
-    'repeatable agentId=dod=test',
-    (value: string, prev: string[] = []) => [...prev, value],
-    [],
-  )
-  .option('--require-qa')
-  .option('--auto-report')
-  .option('--record-feedback')
+  .requiredOption('--orchestrator-agent-id <agentId>')
+  .requiredOption('--orchestrator-session-key <sessionKey>')
+  .requiredOption('--orchestrator-session-id <sessionId>')
   .option('--json')
   .action((options) => {
-    const payload = runPipeline(loadRuntime().paths, {
+    const loaded = loadRuntime();
+    const payload = runPipeline(loaded.paths, {
       title: options.title,
       description: options.description,
       scale: options.scale,
       requiredAgents: options.requiredAgent,
-      evidenceSummaries: options.evidenceSummary,
-      verificationMappings: options.verificationMap,
-      requireQa: Boolean(options.requireQa),
-      autoReport: Boolean(options.autoReport),
-      recordFeedback: Boolean(options.recordFeedback),
+      orchestratorAgentId: options.orchestratorAgentId,
+      orchestratorSessionKey: options.orchestratorSessionKey,
+      orchestratorSessionId: options.orchestratorSessionId,
+      eligibleOrchestratorAgentIds: configuredOrchestratorEligibility(loaded.config),
     });
-    printValue(payload, true);
+    writeHighLevelResult(payload);
   });
 
 // ─── run / inspect ──────────────────────────────────────────────────────────
@@ -1318,13 +1779,31 @@ program
     const port = parseInt(options.port, 10);
     if (isNaN(port) || port < 1 || port > 65535) {
       console.error(`Invalid port: ${options.port}`);
-      process.exitCode = 1;
+      process.exitCode = 3;
       return;
     }
     await runDashboard({ port });
   });
 
 program.parseAsync(process.argv).catch((error) => {
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exitCode = 1;
+  const rawCode = isRecord(error) && typeof error.code === 'string' ? error.code : '';
+  if (rawCode === 'commander.helpDisplayed' || rawCode === 'commander.version') {
+    process.exitCode = 0;
+    return;
+  }
+  const code = rawCode.startsWith('commander.')
+    ? 'invalid_argument'
+    : rawCode || 'cli_execution_failed';
+  const message = error instanceof Error ? error.message : String(error);
+  if (process.argv.includes('--json')) {
+    writeTaskJson({
+      ok: false,
+      outcome: code === 'cli_execution_failed' ? 'failed' : 'rejected',
+      snapshotUnchanged: true,
+      error: { code, message },
+    });
+  } else {
+    console.error(message);
+  }
+  process.exitCode = taskErrorExitCode(code);
 });

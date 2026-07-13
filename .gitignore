@@ -46,6 +46,7 @@ pip-wheel-metadata/
 
 # Project runtime state
 .zigrix/
+.gjc/
 logs/
 .tmp/
 .scratch/
