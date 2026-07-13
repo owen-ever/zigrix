@@ -2,10 +2,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+import { importOrchestrationState } from '../src/migrate/import-orchestration.js';
+import type { ZigrixPaths } from '../src/state/paths.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const nodeBin = process.execPath;
@@ -31,6 +34,19 @@ function runCli(args: string[], env: NodeJS.ProcessEnv): string {
     env,
     encoding: 'utf8',
   });
+}
+
+function createDestinationPaths(baseDir: string): ZigrixPaths {
+  return {
+    baseDir,
+    tasksDir: path.join(baseDir, 'tasks'),
+    promptsDir: path.join(baseDir, 'prompts'),
+    evidenceDir: path.join(baseDir, 'evidence'),
+    eventsFile: path.join(baseDir, 'tasks.jsonl'),
+    indexFile: path.join(baseDir, 'index.json'),
+    runsDir: path.join(baseDir, 'runs'),
+    rulesDir: path.join(baseDir, 'rules'),
+  };
 }
 
 function createLegacyFixture(tmpRoot: string): { legacyDir: string; taskId: string } {
@@ -177,7 +193,7 @@ function createLegacyFixture(tmpRoot: string): { legacyDir: string; taskId: stri
 }
 
 describe('migration import command', () => {
-  it('imports legacy orchestration state and emits parity report', () => {
+  it('imports schema-v1 metadata for folded read-only access and reports strict verification', () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'zigrix-migrate-import-'));
     const openclawHome = setupOpenClawConfig(tmpRoot);
     const env = { ...process.env, HOME: tmpRoot, OPENCLAW_HOME: openclawHome };
@@ -192,6 +208,8 @@ describe('migration import command', () => {
       synthesizedMetaTasks: string[];
       parity: Record<string, boolean>;
       reportPath: string;
+      stateCheck: { ok: boolean; mode: string; normalizableTaskCount: number };
+      warnings: string[];
     };
 
     expect(result.ok).toBe(true);
@@ -201,10 +219,59 @@ describe('migration import command', () => {
     expect(result.parity.events).toBe(true);
     expect(result.parity.statusBuckets).toBe(true);
     expect(fs.existsSync(result.reportPath)).toBe(true);
+    expect(result.stateCheck).toEqual({
+      ok: true,
+      mode: 'legacy-v1-preflight',
+      normalizableTaskCount: 1,
+      canonicalIndex: true,
+      statusBuckets: true,
+      activeTasks: true,
+      rebuiltIndexReadable: true,
+    });
+    expect(result.warnings).toContain(
+      'imported task metadata remains schemaVersion 1 and will be normalized by the first typed task command',
+    );
+
+    const metaPath = path.join(tmpRoot, '.zigrix', 'tasks', `${taskId}.meta.json`);
+    const importedMetaBytes = fs.readFileSync(metaPath);
+    const importedMeta = JSON.parse(importedMetaBytes.toString('utf8')) as {
+      schemaVersion: number;
+      taskId: string;
+      status: string;
+    };
+    expect(importedMeta).toMatchObject({
+      schemaVersion: 1,
+      taskId,
+      status: 'REPORTED',
+    });
 
     const statusRaw = runCli(['task', 'status', taskId, '--json'], env);
-    const status = JSON.parse(statusRaw) as { status: string };
-    expect(status.status).toBe('REPORTED');
+    const status = JSON.parse(statusRaw) as {
+      schemaVersion: number;
+      revision: number;
+      taskId: string;
+      status: string;
+    };
+    expect(status).toMatchObject({
+      schemaVersion: 2,
+      revision: 0,
+      taskId,
+      status: 'REPORTED',
+    });
+    expect(fs.readFileSync(metaPath)).toEqual(importedMetaBytes);
+
+    const listed = JSON.parse(runCli(['task', 'list', '--json'], env)) as Array<{
+      schemaVersion: number;
+      revision: number;
+      taskId: string;
+      status: string;
+    }>;
+    expect(listed).toContainEqual(expect.objectContaining({
+      schemaVersion: 2,
+      revision: 0,
+      taskId,
+      status: 'REPORTED',
+    }));
 
     const mergedPath = path.join(tmpRoot, '.zigrix', 'evidence', taskId, '_merged.json');
     const merged = JSON.parse(fs.readFileSync(mergedPath, 'utf8')) as {
@@ -213,9 +280,21 @@ describe('migration import command', () => {
     expect(merged.qaVerification.complete).toBe(true);
     expect(merged.qaVerification.importedLegacy).toBe(true);
 
-    const checkRaw = runCli(['state', 'check', '--json'], env);
-    const check = JSON.parse(checkRaw) as { ok: boolean };
-    expect(check.ok).toBe(true);
+    const checkResult = spawnSync(
+      nodeBin,
+      ['dist/index.js', 'state', 'check', '--json'],
+      { cwd: repoRoot, env, encoding: 'utf8' },
+    );
+    expect(checkResult.status).toBe(5);
+    expect(checkResult.stderr).toBe('');
+    const check = JSON.parse(checkResult.stdout) as {
+      ok: boolean;
+      taskCount: number;
+      issues: string[];
+    };
+    expect(check.ok).toBe(false);
+    expect(check.taskCount).toBe(0);
+    expect(check.issues).toContain(`${taskId}.meta.json is not schemaVersion 2`);
   });
 
   it('supports state import alias for legacy migration', () => {
@@ -243,13 +322,129 @@ describe('migration import command', () => {
 
     let failed = false;
     try {
-      runCli(['migrate', 'import-orchestration', '--from', legacyDir, '--yes', '--json'], env);
+      runCli(['migrate', 'import-orchestration', '--from', legacyDir, '--yes'], env);
     } catch (error) {
       failed = true;
       const stderr = (error as { stderr?: string }).stderr ?? '';
       expect(stderr).toContain('refusing to import into non-empty runtime state');
+      expect((error as { status?: number }).status).toBe(3);
     }
 
     expect(failed).toBe(true);
+
+    let jsonFailed = false;
+    try {
+      runCli(['migrate', 'import-orchestration', '--from', legacyDir, '--yes', '--json'], env);
+    } catch (error) {
+      jsonFailed = true;
+      const failure = error as { status?: number; stdout?: string; stderr?: string };
+      expect(failure.status).toBe(3);
+      expect(failure.stderr ?? '').toBe('');
+      expect(JSON.parse(failure.stdout ?? '')).toMatchObject({
+        ok: false,
+        outcome: 'rejected',
+        snapshotUnchanged: true,
+        error: {
+          code: 'invalid_state',
+          message: expect.stringContaining('refusing to import into non-empty runtime state'),
+        },
+      });
+    }
+    expect(jsonFailed).toBe(true);
+  });
+  it('rejects malformed present legacy JSON before creating destination state', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'zigrix-migrate-malformed-'));
+    const { legacyDir, taskId } = createLegacyFixture(tmpRoot);
+    const malformedPath = path.join(legacyDir, 'tasks', `${taskId}.meta.json`);
+    fs.writeFileSync(malformedPath, '{"schemaVersion":1,"taskId":');
+    const destination = createDestinationPaths(path.join(tmpRoot, 'destination'));
+
+    expect(() => importOrchestrationState(destination, { fromDir: legacyDir }))
+      .toThrow(`invalid legacy JSON ${malformedPath}`);
+    expect(fs.existsSync(destination.baseDir)).toBe(false);
+  });
+
+  it('reports a failed post-write gate when rebuilt task status projection differs', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'zigrix-migrate-projection-'));
+    const { legacyDir, taskId } = createLegacyFixture(tmpRoot);
+    const destination = createDestinationPaths(path.join(tmpRoot, 'destination'));
+    const targetMeta = path.join(destination.tasksDir, `${taskId}.meta.json`);
+    const originalRename = fs.renameSync.bind(fs);
+    const rename = vi.spyOn(fs, 'renameSync').mockImplementation((source, target) => {
+      originalRename(source, target);
+      if (String(target) === destination.indexFile) {
+        const metadata = JSON.parse(fs.readFileSync(targetMeta, 'utf8')) as Record<string, unknown>;
+        metadata.status = 'OPEN';
+        fs.writeFileSync(targetMeta, `${JSON.stringify(metadata, null, 2)}\n`, 'utf8');
+      }
+    });
+
+    try {
+      const result = importOrchestrationState(destination, { fromDir: legacyDir });
+      expect(result.ok).toBe(false);
+      expect(result.parity.statusBuckets).toBe(false);
+      expect(result.parity.activeTasks).toBe(false);
+      expect(result.stateCheck).toMatchObject({
+        ok: false,
+        canonicalIndex: false,
+        statusBuckets: false,
+        activeTasks: false,
+      });
+    } finally {
+      rename.mockRestore();
+    }
+  });
+
+  it('derives merged-only evidence membership and completion from normalized items', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'zigrix-migrate-merged-only-'));
+    const { legacyDir, taskId } = createLegacyFixture(tmpRoot);
+    const sourceEvidenceDir = path.join(legacyDir, 'evidence', taskId);
+    fs.rmSync(path.join(sourceEvidenceDir, 'qa-main.json'));
+    fs.writeFileSync(path.join(sourceEvidenceDir, '_merged.json'), `${JSON.stringify({
+      taskId,
+      requiredAgents: ['qa-main'],
+      presentAgents: [],
+      missingAgents: ['qa-main'],
+      qaAgentId: 'qa-main',
+      qaPresent: false,
+      qaVerification: {
+        required: true,
+        mappingCount: 0,
+        mappings: [],
+        complete: true,
+      },
+      complete: true,
+      items: [{
+        agentId: 'qa-main',
+        runId: 'run-qa-001',
+        sessionKey: 'agent:qa-main:subagent:qa-session-001',
+        sessionId: 'qa-session-id-001',
+        evidence: { summary: 'merged-only QA evidence' },
+      }],
+    }, null, 2)}\n`);
+
+    const destination = createDestinationPaths(path.join(tmpRoot, 'destination'));
+    const result = importOrchestrationState(destination, { fromDir: legacyDir });
+    expect(result.ok).toBe(true);
+
+    const merged = JSON.parse(fs.readFileSync(
+      path.join(destination.evidenceDir, taskId, '_merged.json'),
+      'utf8',
+    )) as {
+      presentAgents: string[];
+      missingAgents: string[];
+      qaPresent: boolean;
+      qaVerification: { required: boolean; complete: boolean };
+      complete: boolean;
+      items: Array<{ agentId: string }>;
+    };
+    expect(merged).toMatchObject({
+      presentAgents: ['qa-main'],
+      missingAgents: [],
+      qaPresent: true,
+      qaVerification: { required: true, complete: true },
+      complete: true,
+      items: [{ agentId: 'qa-main' }],
+    });
   });
 });
