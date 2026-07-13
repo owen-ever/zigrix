@@ -1,9 +1,10 @@
 import fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-
 import {
   checkZigrixInPath,
   ensureOpenClawInPath,
@@ -16,6 +17,32 @@ import {
   resolveZigrixBin,
   type PathStabilizeResult,
 } from '../src/onboard.js';
+
+function runInstallLauncherHelper(
+  repoRoot: string,
+  launcherPath: string,
+  env: NodeJS.ProcessEnv = process.env,
+) {
+  const installScript = fs.readFileSync(path.join(process.cwd(), 'install.sh'), 'utf8');
+  const helpers = installScript.match(
+    /# BEGIN launcher safety helpers\n([\s\S]*?)# END launcher safety helpers/,
+  );
+  if (!helpers?.[1]) {
+    throw new Error('install.sh launcher safety helpers not found');
+  }
+
+  const shell = [
+    'set -euo pipefail',
+    'REPO_ROOT="$1"',
+    helpers[1],
+    'ensure_zigrix_launcher "$2"',
+  ].join('\n');
+  return spawnSync(
+    'bash',
+    ['-c', shell, 'zigrix-launcher-test', repoRoot, launcherPath],
+    { encoding: 'utf8', env },
+  );
+}
 
 // ─── resolveZigrixBin ─────────────────────────────────────────────────────────
 
@@ -116,6 +143,117 @@ describe('ensureZigrixInPath', () => {
     if (!result.alreadyInPath && !result.symlinkCreated) {
       expect(result.warning).toBeTruthy();
     }
+  });
+});
+
+// ─── install.sh launcher safety ───────────────────────────────────────────────
+
+describe('install.sh launcher safety', () => {
+  let tmpDir: string;
+  let repoRoot: string;
+  let sourcePath: string;
+  let launcherPath: string;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zigrix-install-launcher-'));
+    repoRoot = path.join(tmpDir, 'repo');
+    sourcePath = path.join(repoRoot, 'dist', 'index.js');
+    launcherPath = path.join(tmpDir, 'bin', 'zigrix');
+    fs.mkdirSync(path.dirname(sourcePath), { recursive: true });
+    fs.mkdirSync(path.dirname(launcherPath), { recursive: true });
+    fs.writeFileSync(sourcePath, '#!/usr/bin/env node\n', { mode: 0o755 });
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('preserves a foreign launcher file and reports the actual conflict', () => {
+    fs.writeFileSync(launcherPath, 'foreign launcher\n');
+
+    const result = runInstallLauncherHelper(repoRoot, launcherPath);
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain('existing file is not a Zigrix-controlled link');
+    expect(fs.readFileSync(launcherPath, 'utf8')).toBe('foreign launcher\n');
+  });
+
+  it('preserves a foreign launcher link and reports its target', () => {
+    const foreignTarget = path.join(tmpDir, 'foreign', 'zigrix');
+    fs.mkdirSync(path.dirname(foreignTarget), { recursive: true });
+    fs.writeFileSync(foreignTarget, 'foreign launcher\n');
+    fs.symlinkSync(foreignTarget, launcherPath);
+
+    const result = runInstallLauncherHelper(repoRoot, launcherPath);
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(`symbolic link points to '${foreignTarget}'`);
+    expect(fs.readlinkSync(launcherPath)).toBe(foreignTarget);
+  });
+
+  it('leaves an already-correct launcher link unchanged', () => {
+    fs.symlinkSync(sourcePath, launcherPath);
+    const before = fs.lstatSync(launcherPath).ino;
+
+    const result = runInstallLauncherHelper(repoRoot, launcherPath);
+
+    expect(result.status).toBe(0);
+    expect(fs.lstatSync(launcherPath).ino).toBe(before);
+    expect(fs.readlinkSync(launcherPath)).toBe(sourcePath);
+  });
+
+  it('allows a self-path no-op only for the validated canonical checkout entry', () => {
+    const before = fs.lstatSync(sourcePath).ino;
+
+    const result = runInstallLauncherHelper(repoRoot, sourcePath);
+
+    expect(result.status).toBe(0);
+    expect(fs.lstatSync(sourcePath).isFile()).toBe(true);
+    expect(fs.lstatSync(sourcePath).ino).toBe(before);
+  });
+
+  it('creates an absent launcher from the canonical checkout entry and ignores foreign PATH', () => {
+    const foreignBinDir = path.join(tmpDir, 'foreign-bin');
+    const foreignZigrix = path.join(foreignBinDir, 'zigrix');
+    fs.mkdirSync(foreignBinDir);
+    fs.writeFileSync(foreignZigrix, '#!/bin/sh\n', { mode: 0o755 });
+
+    const created = runInstallLauncherHelper(repoRoot, launcherPath, {
+      ...process.env,
+      PATH: `${foreignBinDir}${path.delimiter}${process.env.PATH ?? ''}`,
+    });
+
+    expect(created.status).toBe(0);
+    expect(fs.readlinkSync(launcherPath)).toBe(fs.realpathSync(sourcePath));
+    expect(fs.realpathSync(launcherPath)).not.toBe(fs.realpathSync(foreignZigrix));
+  });
+
+  it('rejects a canonical checkout entry that is not executable', () => {
+    fs.chmodSync(sourcePath, 0o644);
+
+    const result = runInstallLauncherHelper(repoRoot, launcherPath);
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain('is not a real executable file');
+    expect(fs.existsSync(launcherPath)).toBe(false);
+  });
+
+  it('preflights initialization without relabeling configure failures', () => {
+    const installScript = fs.readFileSync(path.join(process.cwd(), 'install.sh'), 'utf8');
+    const preflight = installScript.indexOf('if [[ ! -f "$ZIGRIX_CONFIG_PATH" ]]');
+    const configure = installScript.indexOf('"$ZIGRIX_SOURCE" configure --section skills --yes');
+
+    expect(preflight).toBeGreaterThan(-1);
+    expect(configure).toBeGreaterThan(preflight);
+    expect(installScript).toContain(
+      'OpenClaw skill synchronization failed; see the configure diagnostics above for the actual cause.',
+    );
+    expect(installScript).not.toContain(
+      'skills-only configuration requires initialized Zigrix state',
+    );
+    expect(installScript).not.toContain('ln -sfn');
+    expect(installScript).not.toContain('command -v zigrix');
+    expect(installScript).toContain('- executable: $ZIGRIX_SOURCE');
   });
 });
 
@@ -233,15 +371,56 @@ describe('openclaw path stabilization', () => {
 // ─── resolveSkillsDir ─────────────────────────────────────────────────────────
 
 describe('resolveSkillsDir', () => {
-  it('resolves to a directory containing skill subdirs', () => {
-    const dir = resolveSkillsDir();
-    // When running from the zigrix repo, this should find skills/
-    if (dir) {
-      expect(fs.existsSync(dir)).toBe(true);
-      const entries = fs.readdirSync(dir);
-      expect(entries.some((e) => e.startsWith('zigrix-'))).toBe(true);
-      expect(entries).toContain('oz');
+  it('resolves source and packaged module entries from one package root', () => {
+    const packageRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'zigrix-package-root-'));
+    try {
+      fs.mkdirSync(path.join(packageRoot, 'support'), { recursive: true });
+      fs.mkdirSync(path.join(packageRoot, 'skills'));
+      fs.writeFileSync(path.join(packageRoot, 'support', 'openclaw-versions.json'), '{}');
+
+      for (const entryDir of ['src', 'dist']) {
+        const moduleUrl = pathToFileURL(path.join(packageRoot, entryDir, 'onboard.js')).href;
+        expect(resolveSkillsDir(moduleUrl)).toBe(path.join(packageRoot, 'skills'));
+      }
+    } finally {
+      fs.rmSync(packageRoot, { recursive: true, force: true });
     }
+  });
+
+  it('does not fall back to an ancestor package when expected package skills are absent', () => {
+    const ancestorRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'zigrix-package-ancestor-'));
+    try {
+      const packageRoot = path.join(ancestorRoot, 'nested');
+      fs.mkdirSync(path.join(ancestorRoot, 'skills'));
+      fs.writeFileSync(path.join(ancestorRoot, 'package.json'), '{}');
+      fs.mkdirSync(path.join(packageRoot, 'support'), { recursive: true });
+      fs.writeFileSync(path.join(packageRoot, 'support', 'openclaw-versions.json'), '{}');
+
+      const moduleUrl = pathToFileURL(path.join(packageRoot, 'dist', 'onboard.js')).href;
+      expect(resolveSkillsDir(moduleUrl)).toBeNull();
+    } finally {
+      fs.rmSync(ancestorRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects a skills source linked from outside the manifest package root', () => {
+    const packageRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'zigrix-package-mismatch-'));
+    const foreignSkills = fs.mkdtempSync(path.join(os.tmpdir(), 'zigrix-foreign-skills-'));
+    try {
+      fs.mkdirSync(path.join(packageRoot, 'support'));
+      fs.writeFileSync(path.join(packageRoot, 'support', 'openclaw-versions.json'), '{}');
+      fs.symlinkSync(foreignSkills, path.join(packageRoot, 'skills'));
+
+      const moduleUrl = pathToFileURL(path.join(packageRoot, 'dist', 'onboard.js')).href;
+      expect(resolveSkillsDir(moduleUrl)).toBeNull();
+    } finally {
+      fs.rmSync(packageRoot, { recursive: true, force: true });
+      fs.rmSync(foreignSkills, { recursive: true, force: true });
+    }
+  });
+
+  it('resolves the checked-out package skills directory', () => {
+    expect(resolveSkillsDir()).toBe(path.join(process.cwd(), 'skills'));
   });
 });
 
@@ -249,47 +428,121 @@ describe('resolveSkillsDir', () => {
 
 describe('registerSkills', () => {
   let tmpOpenClawHome: string;
+  let baseDir: string;
 
   beforeEach(() => {
     tmpOpenClawHome = fs.mkdtempSync(path.join(os.tmpdir(), 'zigrix-skills-test-'));
+    baseDir = path.join(tmpOpenClawHome, '.zigrix');
   });
 
   afterEach(() => {
     fs.rmSync(tmpOpenClawHome, { recursive: true, force: true });
   });
 
-  it('creates symlinks for each skill in the openclaw skills dir', () => {
-    const result = registerSkills(tmpOpenClawHome);
+  it('installs managed real copies and keeps provenance outside the loader-visible root', () => {
+    const result = registerSkills(tmpOpenClawHome, baseDir);
     const skillsDir = path.join(tmpOpenClawHome, 'skills');
 
-    // Should have registered some skills (from the repo's skills/ dir)
-    if (resolveSkillsDir()) {
-      expect(result.registered.length + result.skipped.length).toBeGreaterThan(0);
-      expect([...result.registered, ...result.skipped]).toContain('oz');
+    expect(result.ok).toBe(true);
+    expect(result.registered).toContain('oz');
+    expect(result.conflicts).toHaveLength(0);
+    expect(result.failed).toHaveLength(0);
+    expect(result.outcomes.every((outcome) => outcome.status === 'synchronized')).toBe(true);
 
-      // Each registered skill should be a symlink
-      for (const name of result.registered) {
-        const target = path.join(skillsDir, name);
-        expect(fs.existsSync(target)).toBe(true);
-        expect(fs.lstatSync(target).isSymbolicLink()).toBe(true);
-        // Should contain a SKILL.md
-        expect(fs.existsSync(path.join(target, 'SKILL.md'))).toBe(true);
-      }
+    for (const name of result.registered) {
+      const target = path.join(skillsDir, name);
+      expect(fs.lstatSync(target).isDirectory()).toBe(true);
+      expect(fs.lstatSync(target).isSymbolicLink()).toBe(false);
+      expect(fs.existsSync(path.join(target, 'SKILL.md'))).toBe(true);
     }
+
+    expect(fs.readdirSync(skillsDir).some((name) => name.startsWith('.zigrix'))).toBe(false);
+    const provenanceRoot = path.join(baseDir, 'openclaw-skill-state');
+    expect(fs.readdirSync(provenanceRoot)).toHaveLength(1);
   });
 
-  it('is idempotent — second run skips already-registered skills', () => {
-    const first = registerSkills(tmpOpenClawHome);
-    const second = registerSkills(tmpOpenClawHome);
+  it('reports managed skills as unchanged without replacing them', () => {
+    registerSkills(tmpOpenClawHome, baseDir);
+    const target = path.join(tmpOpenClawHome, 'skills', 'oz');
+    const before = fs.statSync(target).ino;
 
-    // Everything registered in first run should be skipped in second
-    expect(second.registered).toHaveLength(0);
-    expect(second.skipped.length).toBe(first.registered.length + first.skipped.length);
+    const result = registerSkills(tmpOpenClawHome, baseDir);
+
+    expect(result.ok).toBe(true);
+    expect(result.registered).toContain('oz');
+    expect(result.skipped).toContain('oz');
+    expect(result.outcomes.every((outcome) => outcome.status === 'unchanged')).toBe(true);
+    expect(fs.statSync(target).ino).toBe(before);
   });
 
-  it('returns empty result when openclaw home does not exist', () => {
-    const result = registerSkills('/tmp/nonexistent-openclaw-test-dir');
-    // Should not crash, might have failed entries
-    expect(result).toBeDefined();
+  it('migrates only the exact bundled legacy link to a managed real copy', () => {
+    const skillsSource = resolveSkillsDir();
+    expect(skillsSource).not.toBeNull();
+    const skillsDir = path.join(tmpOpenClawHome, 'skills');
+    const target = path.join(skillsDir, 'oz');
+    fs.mkdirSync(skillsDir, { recursive: true });
+    fs.symlinkSync(path.join(skillsSource!, 'oz'), target);
+
+    const result = registerSkills(tmpOpenClawHome, baseDir);
+    const outcome = result.outcomes.find((item) => item.skill === 'oz');
+
+    expect(result.ok).toBe(true);
+    expect(outcome?.status).toBe('synchronized');
+    expect(fs.lstatSync(target).isDirectory()).toBe(true);
+    expect(fs.lstatSync(target).isSymbolicLink()).toBe(false);
+    expect(fs.existsSync(path.join(target, 'SKILL.md'))).toBe(true);
+  });
+
+  it('rejects a legacy-looking link that does not resolve to the exact bundled source', () => {
+    const skillsSource = resolveSkillsDir();
+    expect(skillsSource).not.toBeNull();
+    const foreignSource = path.join(tmpOpenClawHome, 'foreign-oz');
+    fs.cpSync(path.join(skillsSource!, 'oz'), foreignSource, { recursive: true });
+    const target = path.join(tmpOpenClawHome, 'skills', 'oz');
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.symlinkSync(foreignSource, target);
+
+    const result = registerSkills(tmpOpenClawHome, baseDir);
+    const outcome = result.outcomes.find((item) => item.skill === 'oz');
+
+    expect(result.ok).toBe(false);
+    expect(outcome).toMatchObject({
+      status: 'conflict',
+      code: 'foreign_skill_link',
+    });
+    expect(fs.lstatSync(target).isSymbolicLink()).toBe(true);
+    expect(fs.realpathSync(target)).toBe(fs.realpathSync(foreignSource));
+  });
+
+  it('preserves user drift and reports a managed-target conflict', () => {
+    registerSkills(tmpOpenClawHome, baseDir);
+    const target = path.join(tmpOpenClawHome, 'skills', 'oz', 'SKILL.md');
+    const userContent = `${fs.readFileSync(target, 'utf8')}\nuser customization\n`;
+    fs.writeFileSync(target, userContent);
+
+    const result = registerSkills(tmpOpenClawHome, baseDir);
+    const outcome = result.outcomes.find((item) => item.skill === 'oz');
+
+    expect(result.ok).toBe(false);
+    expect(result.conflicts).toContain('oz');
+    expect(outcome).toMatchObject({
+      skill: 'oz',
+      status: 'conflict',
+      code: 'managed_target_conflict',
+    });
+    expect(fs.readFileSync(target, 'utf8')).toBe(userContent);
+    expect(fs.lstatSync(path.dirname(target)).isSymbolicLink()).toBe(false);
+  });
+
+  it('returns a failed outcome when the loader skills root cannot be created', () => {
+    fs.writeFileSync(path.join(tmpOpenClawHome, 'skills'), 'occupied');
+
+    const result = registerSkills(tmpOpenClawHome, baseDir);
+
+    expect(result.ok).toBe(false);
+    expect(result.failed).toEqual(['*']);
+    expect(result.outcomes).toEqual([
+      expect.objectContaining({ skill: '*', status: 'failed', code: 'skill_sync_failed' }),
+    ]);
   });
 });
