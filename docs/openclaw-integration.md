@@ -42,10 +42,51 @@ Bundled skills include:
 
 When OpenClaw is present, `zigrix onboard` automatically covers:
 
-1. **PATH stabilization** — ensures `zigrix` is reachable from the gateway-visible PATH. If not found, creates a symlink in `~/.local/bin/` and warns if that directory isn't in PATH.
-2. **Skill registration** — symlinks all bundled OpenClaw skills (`skills/oz`, `skills/zigrix-*`) into `~/.openclaw/skills/`. Idempotent: skips existing symlinks that already point to the correct source.
+1. **PATH stabilization** — ensures `zigrix` is reachable from the gateway-visible PATH. If not found, creates a CLI symlink in `~/.local/bin/` and warns if that directory isn't in PATH.
+2. **Skill registration** — synchronizes all bundled OpenClaw skills (`skills/oz`, `skills/zigrix-*`) as real directories in `~/.openclaw/skills/`.
 3. **Agent import** — reads `openclaw.json`, filters out `main`, normalizes imported roles to Zigrix standard roles, and sets/validates `agents.orchestration.orchestratorId`.
-4. **Readiness verification** — `zigrix doctor` reports OpenClaw detection status, skill dir presence, PATH reachability, and rule file counts.
+4. **Readiness verification** — `zigrix doctor` reports OpenClaw detection status, skill directory presence, PATH reachability, and rule file counts.
+
+The PATH symlink is only for CLI discovery. OpenClaw skill registration never uses it: each registered skill has a real directory and resolves inside the OpenClaw skills root.
+
+## Managed skill synchronization
+
+The canonical supported OpenClaw versions are listed in [support-matrix.md](support-matrix.md). Zigrix currently claims managed-copy compatibility only with OpenClaw `2026.4.26`.
+
+For the usual root `~/.openclaw/skills`, Zigrix installs real directories such as `~/.openclaw/skills/oz/`. Durable provenance and per-skill locks live under:
+
+```text
+<baseDir>/openclaw-skill-state/<rootKey>/{manifests,locks}
+```
+
+The same-device recovery workspace is deliberately invisible to the OpenClaw skill loader:
+
+```text
+<dirname(skillsRoot)>/.zigrix-skill-txn/<rootKey>/<skill>/<operationId>/
+```
+
+`zigrix onboard` and `zigrix configure --section skills` use the same synchronization contract. Their nested skill synchronization result contains `ok` and `outcomes`; each outcome has:
+
+```text
+skill
+status: synchronized | unchanged | conflict | failed
+action: fresh | adopt | migrate | update | remove   # present when applicable
+code, message                                      # diagnostics when applicable
+```
+
+Outcome meanings:
+- `status: synchronized` with `action: fresh`: install a bundled skill when no target or baseline exists
+- `status: synchronized` with `action: adopt`: record provenance for an identical unmanaged real directory without replacing it
+- `status: synchronized` with `action: migrate`: replace only an exact legacy link to the bundled source with a managed real directory
+- `status: synchronized` with `action: update`: replace an unchanged manifest-owned baseline with the new bundled tree
+- `status: synchronized` with `action: remove`: remove a clean manifest-owned tree after that skill disappears from the bundle
+- `status: unchanged`: leave an already matching managed tree in place
+- `status: conflict`: preserve user drift or an unowned/unsafe path and reject that skill
+- `status: failed`: report an operational failure without claiming synchronization
+
+A target that differs from its recorded baseline is user drift. Zigrix preserves it and reports `conflict`; it does not merge or overwrite user content. Any `conflict` or `failed` outcome makes the overall skill step unsuccessful and the command exits with code 5, but completed or independently safe sibling synchronization remains in place.
+
+Replacement and removal are journaled through `PREPARED`, `OLD_MOVED`, `NEW_INSTALLED`, `BASELINE_COMMITTED`, `CLEANUP_STARTED`, and `CLEANUP_COMPLETE`. Re-running the same onboarding or skills configuration command rolls an interrupted operation forward from its durable phase. Recovery never promises rollback. During cleanup, unexpected or modified survivors stop deletion and are preserved; already verified deletions remain safely completed.
 
 Optional:
 - append Zigrix helper context into workspace notes such as `TOOLS.md`

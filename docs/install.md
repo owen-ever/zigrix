@@ -51,7 +51,7 @@ zigrix onboard
 ./install.sh --with-openclaw-skills
 ```
 
-Note: `zigrix onboard` now handles skill registration automatically when OpenClaw is detected. The `--with-openclaw-skills` flag remains for backward compatibility.
+Note: `zigrix onboard` now synchronizes skills automatically when supported OpenClaw is detected. The `--with-openclaw-skills` flag remains for backward compatibility and uses the same managed-copy behavior.
 
 ## What onboard does
 
@@ -60,8 +60,12 @@ Note: `zigrix onboard` now handles skill registration automatically when OpenCla
 2. Detects OpenClaw (`~/.openclaw/`) and reads `openclaw.json`
 3. Imports agents (filters out `main`, registers with roles)
 4. Seeds bundled rule templates from `rules/defaults/` into `paths.rulesDir`
-5. **PATH stabilization** — if `zigrix` isn't in PATH, creates a symlink in `~/.local/bin/`
-6. **Skill registration** — symlinks bundled OpenClaw skills (`skills/oz`, `skills/zigrix-*`) into `~/.openclaw/skills/`
+5. **PATH stabilization** — if `zigrix` isn't in PATH, creates a CLI symlink in `~/.local/bin/`
+6. **Skill registration** — synchronizes bundled OpenClaw skills (`skills/oz`, `skills/zigrix-*`) as real directories in `~/.openclaw/skills/`
+
+The PATH symlink only exposes the `zigrix` executable. It is not skill registration. Skill targets are managed copies, while provenance, locks, and recovery journals stay outside OpenClaw's loader-visible tree.
+
+Onboard and `zigrix configure --section skills` resume interrupted synchronization before classifying new work. They preserve user-modified targets and return a non-zero status for any `conflict` or `failed` skill, while independently safe sibling skills may still synchronize. Re-run the same command to roll recovery forward; do not delete transaction or provenance state to force a retry.
 
 ## Verify flow
 ```bash
@@ -71,9 +75,9 @@ zigrix config validate --json
 zigrix dashboard --port 3838   # Ctrl+C after startup check
 ```
 
-If OpenClaw is present, `zigrix onboard` should also register:
-- `~/.openclaw/skills/oz`
-- the bundled `zigrix-*` skills
+If supported OpenClaw is present, `zigrix onboard` should also create real skill directories:
+- `~/.openclaw/skills/oz/`
+- the bundled `~/.openclaw/skills/zigrix-*/` directories
 
 At that point the expected chat-side entrypoints are:
 - `/oz fix the auth flow`

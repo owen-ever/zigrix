@@ -1,153 +1,131 @@
 # CLI Specification
 
 > Zigrix is a multi-project parallel task orchestration CLI.
-> Runtime paths come from `zigrix.config.json` (`paths.*`). The canonical config file lives at `~/.zigrix/zigrix.config.json`.
+> Runtime paths come from `zigrix.config.json` (`paths.*`).
 
 ## Design goals
-- predictable command groups
-- low surprise text UX
-- strict `--json` support for automation
-- global state in `paths.baseDir` from `zigrix.config.json`
-- recoverable mutation flows
-- clear split between human onboarding and agent operations
+- Typed, versioned commands with strict `--json` automation output
+- Authoritative metadata snapshots and recoverable mutation flows
+- Stored-principal authorization rather than caller role claims
+- A closed Task, assignment, unit, and result-decision lifecycle
+- Clear separation between requests and top-level transitions
 
-## Product-direction command model
-The intended public flow is:
+## Task command model
 
-```text
-install
-  -> zigrix onboard
-  -> done
-```
-
-Advanced / exceptional flows:
-- `zigrix configure`
-- `zigrix reset`
-
-## Current command tree
+Stable Task command names:
 
 ```text
-zigrix
-├─ onboard [--orchestrator-id <agentId>] [--yes] [--json]
-├─ configure [--section <section>] [--projects-base-dir <path>] [--project-dir <path>] [--orchestrator-id <agentId>] [--yes] [--json]
-├─ init (DEPRECATED → use onboard)
-├─ doctor [--json]
-├─ version
-├─ config
-│  ├─ validate
-│  ├─ get [path]
-│  ├─ schema [path]
-│  ├─ set <path> --value <jsonOrString>
-│  ├─ diff <path>
-│  └─ reset --path <path> --yes
-├─ reset
-│  ├─ config [--path <path>] --yes
-│  └─ state --yes
-├─ state
-│  └─ check
-├─ agent
-│  ├─ list
-│  ├─ add --id --role --runtime [--label] [--include] [--disabled]
-│  ├─ remove <agentId>
-│  ├─ include <agentId>
-│  ├─ exclude <agentId>
-│  ├─ enable <agentId>
-│  ├─ disable <agentId>
-│  └─ set-role <agentId> --role <role>
-├─ rule
-│  ├─ list
-│  ├─ get <path>
-│  ├─ validate
-│  ├─ render <templateKind> --context <json>
-│  ├─ set <path> --value <jsonOrString>
-│  ├─ diff <path>
-│  └─ reset --path <path> --yes
-├─ template
-│  ├─ list
-│  ├─ get <name>
-│  ├─ set <name> --body <body> [--format] [--version] [--placeholders]
-│  ├─ diff <name>
-│  ├─ reset <name> --yes
-│  └─ render <name> --context <json>
-├─ index-rebuild
-├─ task
-│  ├─ dispatch --title --description --scale [--project-dir] [--requested-by] [--constraints]
-│  ├─ create --title --description [--scale] [--required-agent] [--project-dir] [--requested-by] [--prefix]
-│  ├─ list
-│  ├─ status <taskId>
-│  ├─ events [taskId]
-│  ├─ progress --task-id --actor --message [--unit-id] [--work-package]
-│  ├─ stale [--hours] [--apply] [--reason]
-│  ├─ start <taskId>
-│  ├─ finalize <taskId> [--auto-report] [--sec-issues] [--qa-issues]
-│  └─ report <taskId>
-├─ worker
-│  ├─ prepare --task-id --agent-id --description [--constraints] [--unit-id] [--work-package] [--dod] [--project-dir]
-│  ├─ register --task-id --agent-id --session-key [--run-id] [--session-id] [--unit-id] [--work-package] [--reason]
-│  └─ complete --task-id --agent-id --session-key --run-id [--result] [--session-id] [--unit-id] [--work-package]
-├─ evidence
-│  ├─ collect --task-id --agent-id [--run-id] [--transcript] [--summary] [--tool-result] [--notes]
-│  └─ merge --task-id [--required-agent] [--require-qa]
+zigrix task
+├─ create-task
+├─ bind-orchestrator
+├─ start
+├─ block
+├─ resume
+├─ finalize
 ├─ report
-│  └─ render --task-id [--record-events]
-├─ pipeline
-│  └─ run --title --description [--scale] [--required-agent] [--evidence-summary] [--require-qa] [--auto-report] [--record-feedback]
-├─ run <workflowPath>
-├─ inspect <runIdOrPath>
-└─ dashboard [--port <n>]
+├─ block-request
+├─ stale-detected
+├─ ack-block-request
+├─ reject-block-request
+├─ prepare-worker
+├─ register-worker
+├─ submit-unit-result
+├─ approve-unit-result
+├─ reject-unit-result
+├─ expire-assignment
+└─ reassign-worker
 ```
 
-## Key commands
+Transport-specific flags are not part of this document until their integration signatures are stable. JSON command payloads use the binding fields below; clients must not synthesize missing values from role names or local configuration.
 
-### `zigrix onboard`
-Creates runtime state from `zigrix.config.json` (`paths.baseDir` and derived paths), writes default config, seeds directories, stabilizes PATH (symlink if needed), registers bundled OpenClaw skills (including `oz`) into OpenClaw, and initializes role-based agent/orchestrator defaults. Primary human entrypoint.
+## Authority and binding fields
 
-### `zigrix configure`
-Reconfigures one or more sections after initial onboarding. Sections: `agents`, `rules`, `workspace`, `path`, `skills`. Supports `--section <name>` for targeted reconfiguration. Use `--projects-base-dir <path>` to set the workspace base directory and `--orchestrator-id <agentId>` to override orchestrator ownership.
+### Stored orchestrator commands
 
-### `zigrix task dispatch`
-Creates task with full orchestration metadata (workPackages, executionUnits, selectionHints), resolves required/optional roles to enabled agents, generates `orchestratorPrompt` for the configured `orchestratorId`, and writes dispatch prompt file.
+`START`, `BLOCK`, `RESUME`, `FINALIZE`, `REPORT`, worker preparation/registration, result decisions, expiry, and reassignment require:
 
-### `zigrix task finalize`
-Merges evidence, checks execution unit completeness, auto-closes completed units, optionally auto-reports. Handles sec/qa issue flags.
+```json
+{
+  "taskId": "DEV-20260713-001",
+  "agentId": "orchestrator-agent",
+  "sessionKey": "agent:orchestrator:main",
+  "sessionId": "session-001",
+  "bindingEpoch": 1
+}
+```
 
-### `zigrix task create`
-Lower-level manual task creation without dispatch-time role resolution. Use `task dispatch` for the standard orchestration flow.
+All values must exactly match the current stored orchestrator binding. A supplied `role` field is never authority.
 
-### `zigrix doctor`
-Inspects Node version, config, base dir, rules dir, OpenClaw readiness.
+### Worker result submission
 
-### `zigrix dashboard`
-Starts the bundled Next.js standalone dashboard in the foreground.
-- default port: `3838`
-- explicit port: `zigrix dashboard --port <n>`
-- stop: `Ctrl+C`
-- port conflicts fail fast with an explicit error (no auto-port hopping)
+`SUBMIT_UNIT_RESULT` carries result evidence and requires this exact active-assignment identity envelope:
 
-## Global flags
-- `--json` — emit machine-readable JSON
-- `--base-dir <path>` — override Zigrix base directory
-- `--version` — print version and exit
+```json
+{
+  "command": "SUBMIT_UNIT_RESULT",
+  "taskId": "DEV-20260713-001",
+  "agentId": "worker-agent",
+  "sessionKey": "agent:worker:unit-01",
+  "sessionId": "session-101",
+  "runId": "run-101",
+  "unitId": "unit-01",
+  "assignmentEpoch": 2
+}
+```
 
-## Task storage model
-- `<taskId>.meta.json` — machine-readable metadata (source of truth)
-- `<taskId>.md` — human-readable spec (auto-generated on create, editable)
-- Legacy `<taskId>.json` — read with fallback for backward compat
+Evidence bytes are supplied with this envelope through the integration transport; their transport field is intentionally not specified until that signature is stable. The store derives the immutable submission id, ordinal, canonical digest, byte length, and final artifact path. Clients do not choose or overwrite these values. A rejected current result may be resubmitted only by the same active epoch; the new submission gets the next ordinal and preserves prior history.
 
-## Output rules
-- human mode: concise, outcome-first
-- `--json`: valid JSON only on stdout
-- stderr: reserved for actionable warnings/errors
+Workers cannot issue `START`, `BLOCK`, `RESUME`, `FINALIZE`, `REPORT`, approval/rejection, expiry, or reassignment.
 
-## Exit code policy
-- `0` success
-- `1` runtime or readiness failure
-- `2` config error
-- `3` validation error
-- `4` not found
-- `5` integration error
-n error
-or
-- `4` not found
-- `5` integration error
-n error
+## Assignment lifecycle
+
+- `PREPARE_WORKER` is orchestrator-authorized and creates a `PREPARED` assignment epoch with immutable agent/unit/prompt identity.
+- `REGISTER_WORKER` is orchestrator-authorized, activates that exact epoch, and records the session, run, unit, label, and project binding.
+- `EXPIRE_ASSIGNMENT` is an orchestrator decision for a dead/missing or explicitly retired prepared/active assignment. It cannot erase a submitted result.
+- `REASSIGN_WORKER` requires an expired epoch and creates epoch N+1. The prior worker binding remains immutable and invalid.
+- No prepare/register/submit/expire/reassign command is accepted while the Task is `BLOCKED`, `DONE_PENDING_REPORT`, or `REPORTED`; pending recovery is still permitted.
+
+## Result decisions and finalization
+
+`APPROVE_UNIT_RESULT` and `REJECT_UNIT_RESULT` require the exact current submission id, digest, and artifact identity. Decisions are immutable. `FINALIZE` succeeds only when required units have orchestrator-accepted results and readiness/QA/security guards pass. It does not infer completion from worker ownership, session exit, or the existence of unapproved evidence.
+
+## Operational requests
+
+`block-request` and `stale-detected` append typed operational requests. They never change Task status or revision.
+
+- `BLOCK_REQUEST` is operator-only and accepts `user_cancelled` or `operator_blocked`.
+- `STALE_DETECTED` is emitted only by the private system stale detector with diagnostic/session facts.
+- `ACK_BLOCK_REQUEST` is orchestrator-only and composes the real `BLOCK` transition.
+- `REJECT_BLOCK_REQUEST` is orchestrator-only and resolves the request without a top-level transition.
+- If the orchestrator is unavailable, status remains unchanged and status output reports `orchestrator_action_required`.
+
+There is no direct stale-apply, force-status, worker-complete, or generic Task metadata setter.
+
+## Idempotency and recovery
+
+Every mutation carries a deterministic command id, payload digest, schema version, and expected revision. The store checks pending receipt/audit identity before revision validation.
+
+- Same command id and payload resumes or returns the original receipt without a new revision.
+- Same id with a different payload is `command_id_collision`.
+- A different command while a pending commit exists is `pending_commit_conflict`.
+- Failure proven before snapshot rename invocation may return `snapshotUnchanged:true`.
+- Rename attempted/succeeded/unknown or any later evidence/audit/index/clear failure returns `recoverable_in_doubt`, `snapshotUnchanged:false`, and retry metadata.
+- Recovery uses the immutable principal and event stored in `pendingCommit`; a caller cannot replace them.
+
+## Storage and version policy
+
+`<taskId>.meta.json` is the authoritative snapshot. `tasks.jsonl` is a typed/versioned audit diagnostic, and `index.json` is a rebuildable metadata projection. Neither is a source of truth.
+
+Legacy v1 state is normalized in memory and folded into the first revision-1 v2 command. Legacy evidence is diagnostic only. Once a v2 snapshot exists, writable downgrade is unsupported; recovery and mutation require the same or a newer writer.
+
+## Output and exit rules
+
+- Human mode is concise and outcome-first.
+- `--json` writes one valid JSON value to stdout.
+- stderr is reserved for actionable diagnostics.
+- `0`: success
+- `1`: runtime/readiness failure
+- `2`: configuration error
+- `3`: validation error
+- `4`: not found
+- `5`: integration or recoverable in-doubt error

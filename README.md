@@ -58,9 +58,10 @@ Zigrix may be a poor fit if your main goal is a hosted, multi-tenant control pla
 - **Operating systems:** macOS, Linux
 - **Runtime:** Node.js (current LTS recommended)
 - **Package manager:** npm
-- **OpenClaw:** optional, but recommended for full orchestration flow
+- **OpenClaw:** optional; managed skill integration is supported only for version `2026.4.26`
 
 Zigrix still works as a standalone CLI when OpenClaw is not installed.
+The canonical compatibility list is [docs/support-matrix.md](docs/support-matrix.md); no other OpenClaw version or version range is implied.
 
 ---
 
@@ -150,8 +151,10 @@ zigrix reset state --yes
 2. seeds rule files from bundled templates
 3. ensures `zigrix` is reachable from the runtime-visible PATH
 4. detects OpenClaw and imports agents from `openclaw.json`
-5. registers bundled OpenClaw skills into `~/.openclaw/skills/` (including `oz` and the `zigrix-*` packs)
+5. synchronizes bundled OpenClaw skills as managed real directories under `~/.openclaw/skills/` (including `oz` and the `zigrix-*` packs)
 6. leaves the environment ready for agent-led orchestration
+
+The PATH fallback may be a CLI symlink at `~/.local/bin/zigrix`. Skill registration is separate: skill targets are real directories, never the PATH symlink mechanism. Zigrix keeps provenance and recovery journals outside OpenClaw's loader-visible skill tree, preserves user drift, and reports conflicts instead of overwriting it.
 
 ---
 
