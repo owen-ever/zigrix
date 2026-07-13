@@ -1,19 +1,29 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
 import type { ZigrixConfig } from '../config/schema.js';
-import { appendEvent } from '../state/events.js';
+import {
+  executeTaskCommand,
+  resolveOrchestratorPrincipal,
+  resolveWorkerPrincipal,
+} from '../state/task-commands.js';
+import type {
+  CommitFailure,
+  CommitResult,
+  OrchestratorPrincipal,
+  TaskMetadataV2,
+} from '../state/task-model.js';
 import { type ZigrixPaths, ensureBaseState } from '../state/paths.js';
-import { loadTask, resolveTaskPaths, saveTask, type ZigrixTask } from '../state/tasks.js';
+import { digestValue, readTaskMetadata } from '../state/task-store.js';
+import { resolveTaskPaths, type ZigrixTask } from '../state/tasks.js';
 import { buildSpawnLabel, composeWorkerPrompt } from './prompt-compose.js';
 
 export const DEFAULT_REQUIRED_ROLES = ['orchestrator', 'qa'] as const;
 
 function firstNonEmpty(...values: unknown[]): string | null {
   for (const value of values) {
-    if (typeof value === 'string' && value.trim().length > 0) {
-      return value.trim();
-    }
+    if (typeof value === 'string' && value.trim().length > 0) return value.trim();
   }
   return null;
 }
@@ -22,30 +32,8 @@ function roleFallback(
   task: Partial<ZigrixTask> & Record<string, unknown>,
   role: (typeof DEFAULT_REQUIRED_ROLES)[number],
 ): string | null {
-  const roleMap = task.roleAgentMap;
-  if (roleMap && typeof roleMap === 'object') {
-    const mapped = (roleMap as Record<string, unknown>)[role];
-    if (Array.isArray(mapped) && mapped.length > 0) {
-      const first = firstNonEmpty(mapped[0]);
-      if (first) return first;
-    }
-  }
-  return null;
-}
-
-function resolveDefaultRequiredAgents(
-  task: Partial<ZigrixTask> & Record<string, unknown>,
-): string[] {
-  const resolvedByRole: Record<(typeof DEFAULT_REQUIRED_ROLES)[number], string | null> = {
-    orchestrator: firstNonEmpty(task.orchestratorId) ?? roleFallback(task, 'orchestrator'),
-    qa: firstNonEmpty(task.qaAgentId) ?? roleFallback(task, 'qa'),
-  };
-
-  const resolved = DEFAULT_REQUIRED_ROLES
-    .map((role) => resolvedByRole[role])
-    .filter((item): item is string => Boolean(item && item.length > 0));
-
-  return [...new Set(resolved)];
+  const mapped = task.roleAgentMap?.[role];
+  return Array.isArray(mapped) && mapped.length > 0 ? firstNonEmpty(mapped[0]) : null;
 }
 
 export function resolveRequiredAgents(
@@ -53,26 +41,167 @@ export function resolveRequiredAgents(
 ): string[] {
   for (const key of ['requiredAgents', 'selectedAgents', 'baselineRequiredAgents']) {
     const value = task[key];
-    if (Array.isArray(value) && value.length > 0) {
-      return value.map(String);
-    }
+    if (Array.isArray(value) && value.length > 0) return value.map(String);
   }
   const workers = task.workerSessions;
   if (workers && typeof workers === 'object' && Object.keys(workers).length > 0) {
     return Object.keys(workers).sort();
   }
-  return resolveDefaultRequiredAgents(task);
+  return [...new Set([
+    firstNonEmpty(task.orchestratorId) ?? roleFallback(task, 'orchestrator'),
+    firstNonEmpty(task.qaAgentId) ?? roleFallback(task, 'qa'),
+  ].filter((item): item is string => item !== null))];
 }
 
-function normalizePathValue(value: string | null | undefined): string | null {
-  if (typeof value !== 'string' || value.trim().length === 0) return null;
+function normalizePathValue(value: string | null | undefined): string {
+  if (typeof value !== 'string' || value.trim().length === 0) return '';
   return path.resolve(value.trim());
 }
 
 function parseSessionKey(sessionKey: string): { agentId: string; sessionId: string } | null {
   const matched = sessionKey.match(/^agent:([^:]+):subagent:([^:\s]+)$/);
-  if (!matched) return null;
-  return { agentId: matched[1], sessionId: matched[2] };
+  return matched ? { agentId: matched[1], sessionId: matched[2] } : null;
+}
+
+function requiredString(value: string | undefined, field: string): string {
+  const resolved = firstNonEmpty(value);
+  if (!resolved) throw new Error(`${field} is required`);
+  return resolved;
+}
+
+function requiredEpoch(value: number | undefined, field: string): number {
+  if (!Number.isSafeInteger(value) || (value ?? 0) < 1) throw new Error(`${field} is required`);
+  return value as number;
+}
+
+function deterministicCommandId(
+  operation: string,
+  taskId: string,
+  expectedRevision: number,
+  payload: unknown,
+): string {
+  return digestValue({
+    schemaVersion: 1,
+    scope: 'zigrix-orchestration',
+    operation,
+    taskId,
+    expectedRevision,
+    payload,
+  });
+}
+
+type StagedPrompt = {
+  tempPath: string;
+  promptPath: string;
+  contents: string;
+};
+
+function stagePrompt(promptPath: string, prompt: string): StagedPrompt {
+  const contents = `${prompt}\n`;
+  fs.mkdirSync(path.dirname(promptPath), { recursive: true });
+  const tempPath = `${promptPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  const descriptor = fs.openSync(tempPath, 'wx', 0o600);
+  let descriptorOpen = true;
+  try {
+    fs.writeFileSync(descriptor, contents, 'utf8');
+    fs.fsyncSync(descriptor);
+    fs.closeSync(descriptor);
+    descriptorOpen = false;
+    if (fs.readFileSync(tempPath, 'utf8') !== contents) {
+      throw new Error('staged worker prompt verification failed');
+    }
+    return { tempPath, promptPath, contents };
+  } catch (error) {
+    if (descriptorOpen) {
+      try {
+        fs.closeSync(descriptor);
+      } catch {
+        // Preserve the publication failure; cleanup below is still best-effort.
+      }
+    }
+    fs.rmSync(tempPath, { force: true });
+    throw error;
+  }
+}
+
+function cleanupStagedPrompt(staged: StagedPrompt): void {
+  fs.rmSync(staged.tempPath, { force: true });
+}
+
+function publishStagedPrompt(staged: StagedPrompt): void {
+  fs.renameSync(staged.tempPath, staged.promptPath);
+  const directory = fs.openSync(path.dirname(staged.promptPath), 'r');
+  try {
+    fs.fsyncSync(directory);
+  } finally {
+    fs.closeSync(directory);
+  }
+  if (fs.readFileSync(staged.promptPath, 'utf8') !== staged.contents) {
+    throw new Error('published worker prompt verification failed');
+  }
+}
+
+function containedEvidencePath(paths: ZigrixPaths, artifactPath: string): string {
+  if (path.isAbsolute(artifactPath)) throw new Error('submission artifactPath must be relative');
+  const root = path.resolve(paths.evidenceDir);
+  const resolved = path.resolve(root, artifactPath);
+  if (resolved === root || !resolved.startsWith(`${root}${path.sep}`)) {
+    throw new Error('submission artifactPath escapes the evidence directory');
+  }
+  return resolved;
+}
+
+function orchestratorPrincipal(
+  snapshot: TaskMetadataV2,
+  params: {
+    orchestratorAgentId?: string;
+    orchestratorSessionKey?: string;
+    orchestratorSessionId?: string;
+    bindingEpoch?: number;
+  },
+): OrchestratorPrincipal {
+  return resolveOrchestratorPrincipal(snapshot, {
+    agentId: requiredString(params.orchestratorAgentId, 'orchestratorAgentId'),
+    sessionKey: requiredString(params.orchestratorSessionKey, 'orchestratorSessionKey'),
+    sessionId: requiredString(params.orchestratorSessionId, 'orchestratorSessionId'),
+    bindingEpoch: requiredEpoch(params.bindingEpoch, 'bindingEpoch'),
+  });
+}
+
+function failedCommand(
+  taskId: string,
+  operation: string,
+  result: CommitFailure,
+): Record<string, unknown> {
+  return {
+    ok: false,
+    taskId,
+    operation,
+    outcome: result.outcome,
+    error: result.error,
+    snapshotUnchanged: result.snapshotUnchanged,
+    ...(result.pending ? { pending: result.pending } : {}),
+  };
+}
+
+function taskView(snapshot: TaskMetadataV2, config: ZigrixConfig): ZigrixTask {
+  const roleAgentMap: Record<string, string[]> = {};
+  for (const [agentId, agent] of Object.entries(config.agents.registry)) {
+    if (!snapshot.requiredAgents.includes(agentId)) continue;
+    roleAgentMap[agent.role] = [...(roleAgentMap[agent.role] ?? []), agentId];
+  }
+  const qaAgentId = Object.entries(config.agents.registry)
+    .find(([agentId, agent]) => snapshot.requiredAgents.includes(agentId) && agent.role === 'qa')?.[0];
+  return {
+    ...snapshot,
+    requiredAgents: [...snapshot.requiredAgents],
+    units: [...snapshot.units],
+    requests: [...snapshot.requests],
+    workerSessions: {},
+    ...(snapshot.orchestrator ? { orchestratorId: snapshot.orchestrator.agentId } : {}),
+    ...(qaAgentId ? { qaAgentId } : {}),
+    roleAgentMap,
+  };
 }
 
 export function prepareWorker(
@@ -87,72 +216,102 @@ export function prepareWorker(
     workPackage?: string;
     dod?: string;
     projectDir?: string;
+    eligibleAgents?: string[];
+    orchestratorAgentId?: string;
+    orchestratorSessionKey?: string;
+    orchestratorSessionId?: string;
+    bindingEpoch?: number;
+    expectedRevision?: number;
+    commandId?: string;
   },
 ): Record<string, unknown> | null {
   ensureBaseState(paths);
-  const task = loadTask(paths, params.taskId);
-  if (!task) return null;
+  const snapshot = readTaskMetadata(paths, params.taskId);
+  if (!snapshot) return null;
 
+  const unitId = requiredString(params.unitId, 'unitId');
+  const principal = orchestratorPrincipal(snapshot, params);
   const taskPaths = resolveTaskPaths(paths, params.taskId);
-  const promptPath = path.join(paths.promptsDir, `${params.taskId}-${params.agentId}.md`);
-  const projectDir = normalizePathValue(params.projectDir ?? task.projectDir ?? null);
+  const promptPath = path.join(paths.promptsDir, `${params.taskId}-${unitId}-${params.agentId}.md`);
+  const projectDir = normalizePathValue(params.projectDir ?? snapshot.projectDir);
   const spawnLabel = buildSpawnLabel(params.taskId, params.agentId);
-
   const composed = composeWorkerPrompt({
     paths,
     config,
-    task,
+    task: taskView(snapshot, config),
     agentId: params.agentId,
     description: params.description,
     constraints: params.constraints,
-    unitId: params.unitId,
+    unitId,
     workPackage: params.workPackage,
     dod: params.dod,
-    projectDir,
+    projectDir: projectDir || null,
     promptPath,
     specPath: taskPaths.specPath,
     metaPath: taskPaths.metaPath,
   });
-
-  fs.writeFileSync(promptPath, `${composed.prompt}\n`, 'utf8');
-
-  task.workerSessions[params.agentId] = {
-    ...(task.workerSessions[params.agentId] as Record<string, unknown> ?? {}),
-    status: 'prepared',
-    role: composed.role,
-    unitId: params.unitId,
-    workPackage: params.workPackage,
-    promptPath,
-    expectedLabel: spawnLabel,
+  const promptDigest = digestValue(composed.prompt);
+  const prepared = snapshot.units.find((unit) =>
+    unit.id === unitId &&
+    unit.state === 'PREPARED' &&
+    unit.assignments.find((assignment) =>
+      assignment.epoch === unit.currentAssignmentEpoch &&
+      assignment.agentId === params.agentId &&
+      assignment.promptDigest === promptDigest));
+  const expectedRevision = params.expectedRevision ??
+    (prepared && snapshot.revision > 0 ? snapshot.revision - 1 : snapshot.revision);
+  const payload = {
+    unitId,
+    title: params.workPackage ?? params.description,
+    owner: params.agentId,
+    eligibleAgents: [...new Set(params.eligibleAgents?.length ? params.eligibleAgents : [params.agentId])].sort(),
+    agentId: params.agentId,
+    label: spawnLabel,
     projectDir,
+    promptDigest,
   };
+  const commandId = params.commandId ??
+    deterministicCommandId('PREPARE_WORKER', params.taskId, expectedRevision, payload);
+  const stagedPrompt = stagePrompt(promptPath, composed.prompt);
+  let result: CommitResult;
+  try {
+    result = executeTaskCommand(paths, params.taskId, {
+      operation: 'PREPARE_WORKER',
+      commandId,
+      expectedRevision,
+      ...payload,
+    }, principal);
+  } catch (error) {
+    cleanupStagedPrompt(stagedPrompt);
+    throw error;
+  }
+  if (!result.ok) {
+    cleanupStagedPrompt(stagedPrompt);
+    return failedCommand(params.taskId, 'PREPARE_WORKER', result);
+  }
 
-  const required = task.requiredAgents.length > 0 ? task.requiredAgents : resolveRequiredAgents(task);
-  if (!required.includes(params.agentId)) required.push(params.agentId);
-  task.requiredAgents = required;
-  saveTask(paths, task);
+  try {
+    publishStagedPrompt(stagedPrompt);
+  } catch (error) {
+    cleanupStagedPrompt(stagedPrompt);
+    return {
+      ok: false,
+      taskId: params.taskId,
+      operation: 'PREPARE_WORKER',
+      outcome: 'failed',
+      error: {
+        code: 'prompt_publication_failed',
+        message: error instanceof Error ? error.message : String(error),
+      },
+      snapshotUnchanged: false,
+      commandCommitted: true,
+      commandId,
+      revision: result.snapshot.revision,
+    };
+  }
 
-  appendEvent(paths.eventsFile, {
-    event: 'worker_prepared',
-    taskId: params.taskId,
-    phase: 'execution',
-    actor: 'zigrix',
-    targetAgent: params.agentId,
-    status: 'IN_PROGRESS',
-    unitId: params.unitId,
-    workPackage: params.workPackage,
-    payload: {
-      agentId: params.agentId,
-      role: composed.role,
-      description: params.description,
-      constraints: params.constraints ?? '',
-      dod: params.dod ?? '',
-      promptPath,
-      spawnLabel,
-      projectDir,
-    },
-  });
-
+  const unit = result.snapshot.units.find((item) => item.id === unitId);
+  const assignment = unit?.assignments.find((item) => item.epoch === unit.currentAssignmentEpoch);
   return {
     ok: true,
     taskId: params.taskId,
@@ -160,10 +319,14 @@ export function prepareWorker(
     role: composed.role,
     promptPath,
     prompt: composed.prompt,
-    unitId: params.unitId,
+    unitId,
+    assignmentEpoch: assignment?.epoch,
     workPackage: params.workPackage,
-    projectDir,
+    projectDir: projectDir || null,
     spawnLabel,
+    commandId,
+    revision: result.snapshot.revision,
+    outcome: result.outcome,
     ...taskPaths,
   };
 }
@@ -177,15 +340,28 @@ export function registerWorker(
     runId?: string;
     sessionId?: string;
     unitId?: string;
+    assignmentEpoch?: number;
     workPackage?: string;
     reason?: string;
     label?: string;
     projectDir?: string;
+    orchestratorAgentId?: string;
+    orchestratorSessionKey?: string;
+    orchestratorSessionId?: string;
+    bindingEpoch?: number;
+    expectedRevision?: number;
+    commandId?: string;
   },
 ): Record<string, unknown> | null {
-  const task = loadTask(paths, params.taskId);
-  if (!task) return null;
+  const snapshot = readTaskMetadata(paths, params.taskId);
+  if (!snapshot) return null;
 
+  const unitId = requiredString(params.unitId, 'unitId');
+  const assignmentEpoch = requiredEpoch(params.assignmentEpoch, 'assignmentEpoch');
+  const runId = requiredString(params.runId, 'runId');
+  const sessionId = requiredString(params.sessionId, 'sessionId');
+  const label = requiredString(params.label, 'label');
+  const principal = orchestratorPrincipal(snapshot, params);
   const parsedKey = parseSessionKey(params.sessionKey);
   if (parsedKey && parsedKey.agentId !== params.agentId) {
     throw new Error(
@@ -193,85 +369,52 @@ export function registerWorker(
     );
   }
 
-  const previous = (task.workerSessions[params.agentId] as Record<string, unknown>) ?? {};
-  const expectedLabel = firstNonEmpty(previous.expectedLabel) ?? buildSpawnLabel(params.taskId, params.agentId);
-  const providedLabel = firstNonEmpty(params.label);
-  if (!providedLabel) {
-    throw new Error('worker register validation failed: label is required (use spawnLabel from worker prepare).');
-  }
-  if (providedLabel !== expectedLabel) {
-    throw new Error(
-      `worker register validation failed: label mismatch (expected '${expectedLabel}', got '${providedLabel}')`,
-    );
-  }
-
-  const expectedProjectDir = normalizePathValue(
-    firstNonEmpty(previous.projectDir, task.projectDir),
-  );
-  const providedProjectDir = normalizePathValue(params.projectDir);
-  if (expectedProjectDir && !providedProjectDir) {
-    throw new Error('worker register validation failed: projectDir is required for this task.');
-  }
-  if (expectedProjectDir && providedProjectDir && expectedProjectDir !== providedProjectDir) {
-    throw new Error(
-      `worker register validation failed: projectDir mismatch (expected '${expectedProjectDir}', got '${providedProjectDir}')`,
-    );
-  }
-
-  const resolvedSessionId = params.sessionId || parsedKey?.sessionId || null;
-  const resolvedProjectDir = providedProjectDir ?? expectedProjectDir;
-
-  task.workerSessions[params.agentId] = {
-    ...previous,
-    status: 'dispatched',
+  const unit = snapshot.units.find((item) => item.id === unitId);
+  const assignment = unit?.assignments.find((item) => item.epoch === assignmentEpoch);
+  if (!assignment) throw new Error('worker register validation failed: prepared assignment not found');
+  const projectDir = normalizePathValue(params.projectDir);
+  const payload = {
+    unitId,
+    assignmentEpoch,
+    agentId: params.agentId,
+    label,
+    projectDir,
     sessionKey: params.sessionKey,
-    runId: params.runId ?? '',
-    sessionId: resolvedSessionId,
-    unitId: params.unitId,
-    workPackage: params.workPackage,
-    reason: params.reason ?? '',
-    label: providedLabel,
-    expectedLabel,
-    projectDir: resolvedProjectDir,
+    sessionId,
+    runId,
   };
-
-  const required = task.requiredAgents.length > 0 ? task.requiredAgents : resolveRequiredAgents(task);
-  if (!required.includes(params.agentId)) required.push(params.agentId);
-  task.requiredAgents = required;
-  saveTask(paths, task);
-
-  appendEvent(paths.eventsFile, {
-    event: 'worker_dispatched',
-    taskId: params.taskId,
-    phase: 'execution',
-    actor: 'zigrix',
-    targetAgent: params.agentId,
-    status: 'IN_PROGRESS',
-    sessionKey: params.sessionKey,
-    sessionId: resolvedSessionId,
-    unitId: params.unitId,
-    workPackage: params.workPackage,
-    payload: {
-      agentId: params.agentId,
-      runId: params.runId ?? '',
-      reason: params.reason ?? '',
-      label: providedLabel,
-      projectDir: resolvedProjectDir,
-    },
-  });
+  const registered = assignment.state === 'ACTIVE' &&
+    assignment.sessionKey === params.sessionKey &&
+    assignment.sessionId === sessionId &&
+    assignment.runId === runId;
+  const expectedRevision = params.expectedRevision ??
+    (registered && snapshot.revision > 0 ? snapshot.revision - 1 : snapshot.revision);
+  const commandId = params.commandId ??
+    deterministicCommandId('REGISTER_WORKER', params.taskId, expectedRevision, payload);
+  const result = executeTaskCommand(paths, params.taskId, {
+    operation: 'REGISTER_WORKER',
+    commandId,
+    expectedRevision,
+    ...payload,
+  }, principal);
+  if (!result.ok) return failedCommand(params.taskId, 'REGISTER_WORKER', result);
 
   return {
     ok: true,
     taskId: params.taskId,
     agentId: params.agentId,
     sessionKey: params.sessionKey,
-    runId: params.runId ?? '',
-    sessionId: resolvedSessionId,
-    unitId: params.unitId,
+    runId,
+    sessionId,
+    unitId,
+    assignmentEpoch,
     workPackage: params.workPackage,
-    label: providedLabel,
-    projectDir: resolvedProjectDir,
+    label,
+    projectDir,
     status: 'dispatched',
+    commandId,
+    revision: result.snapshot.revision,
+    outcome: result.outcome,
   };
 }
 
@@ -285,55 +428,73 @@ export function completeWorker(
     result?: 'done' | 'blocked' | 'skipped';
     sessionId?: string;
     unitId?: string;
+    assignmentEpoch?: number;
     workPackage?: string;
+    evidence?: unknown;
+    expectedRevision?: number;
+    commandId?: string;
   },
 ): Record<string, unknown> | null {
-  const task = loadTask(paths, params.taskId);
-  if (!task) return null;
-  const prev = (task.workerSessions[params.agentId] as Record<string, unknown>) ?? {};
-  task.workerSessions[params.agentId] = {
-    ...prev,
-    status: params.result ?? 'done',
-    sessionKey: params.sessionKey,
-    runId: params.runId,
-    sessionId: params.sessionId ?? prev.sessionId ?? null,
-    unitId: params.unitId ?? prev.unitId,
-    workPackage: params.workPackage ?? prev.workPackage,
+  const snapshot = readTaskMetadata(paths, params.taskId);
+  if (!snapshot) return null;
+
+  const unitId = requiredString(params.unitId, 'unitId');
+  const assignmentEpoch = requiredEpoch(params.assignmentEpoch, 'assignmentEpoch');
+  const sessionId = requiredString(params.sessionId, 'sessionId');
+  const unit = snapshot.units.find((item) => item.id === unitId);
+  if (!unit) throw new Error(`unit not found: ${unitId}`);
+
+  const operation = unit.state === 'BLOCKED_RESULT'
+    ? 'RESUBMIT_UNIT_RESULT'
+    : unit.state === 'SUBMITTED' && unit.submissions.length > 1
+      ? 'RESUBMIT_UNIT_RESULT'
+      : 'SUBMIT_UNIT_RESULT';
+  const retrying = unit.state === 'SUBMITTED' && unit.currentSubmissionId !== undefined;
+  const expectedRevision = params.expectedRevision ??
+    (retrying && snapshot.revision > 0 ? snapshot.revision - 1 : snapshot.revision);
+  const payload = params.evidence ?? {
+    agentId: params.agentId,
+    result: params.result ?? 'done',
+    workPackage: params.workPackage ?? null,
   };
-  saveTask(paths, task);
-  appendEvent(paths.eventsFile, {
-    event: 'worker_done',
-    taskId: params.taskId,
-    phase: 'execution',
-    actor: params.agentId,
-    targetAgent: params.agentId,
-    status: (params.result ?? 'done') === 'blocked' ? 'BLOCKED' : 'IN_PROGRESS',
+  const commandPayload = { unitId, assignmentEpoch, payload };
+  const commandId = params.commandId ??
+    deterministicCommandId(operation, params.taskId, expectedRevision, commandPayload);
+  const principal = resolveWorkerPrincipal(snapshot, {
+    agentId: params.agentId,
     sessionKey: params.sessionKey,
-    sessionId: params.sessionId ?? null,
-    unitId: params.unitId ?? prev.unitId,
-    workPackage: params.workPackage ?? prev.workPackage,
-    payload: { result: params.result ?? 'done', runId: params.runId },
+    sessionId,
+    runId: params.runId,
+    unitId,
+    assignmentEpoch,
   });
+  const result: CommitResult = executeTaskCommand(paths, params.taskId, {
+    operation,
+    commandId,
+    expectedRevision,
+    ...commandPayload,
+  }, principal);
+  if (!result.ok) return failedCommand(params.taskId, operation, result);
 
-  const evidenceDir = path.join(paths.evidenceDir, params.taskId);
-  const presentAgents = fs.existsSync(evidenceDir)
-    ? fs
-        .readdirSync(evidenceDir)
-        .filter((file) => file.endsWith('.json') && file !== '_merged.json')
-        .map((file) => path.basename(file, '.json'))
-        .sort()
-    : [];
-
-  const required = resolveRequiredAgents(task);
-  const missingAgents = required.filter((agentId) => !presentAgents.includes(agentId));
+  const submittedUnit = result.snapshot.units.find((item) => item.id === unitId);
+  const submission = submittedUnit?.submissions.find((item) => item.id === submittedUnit.currentSubmissionId);
+  const artifactPath = submission?.artifactPath;
+  const evidencePath = artifactPath === undefined ? undefined : containedEvidencePath(paths, artifactPath);
   return {
     ok: true,
     taskId: params.taskId,
     agentId: params.agentId,
     result: params.result ?? 'done',
-    requiredAgents: required,
-    presentEvidenceAgents: presentAgents,
-    missingEvidenceAgents: missingAgents,
-    allEvidenceCollected: missingAgents.length === 0,
+    unitId,
+    assignmentEpoch,
+    submissionId: submission?.id,
+    artifactPath,
+    evidencePath,
+    digest: submission?.digest,
+    byteLength: submission?.byteLength,
+    status: submittedUnit?.state,
+    commandId,
+    revision: result.snapshot.revision,
+    outcome: result.outcome,
   };
 }

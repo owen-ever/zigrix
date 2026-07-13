@@ -186,7 +186,19 @@ describe('doctor and reset flows', () => {
     try {
       const loaded = loadConfig();
       const paths = resolvePaths(loaded.config);
-      createTask(paths, { title: 'reset me', description: 'state reset' });
+      const created = createTask(paths, {
+        commandId: 'reset-doctor-create-401',
+        taskId: 'TASK-20260713-401',
+        title: 'reset me',
+        description: 'state reset',
+      });
+      expect(created.ok).toBe(true);
+      if (!created.ok) throw new Error(`${created.error.code}: ${created.error.message}`);
+      expect(created.snapshot).toMatchObject({
+        taskId: 'TASK-20260713-401',
+        status: 'OPEN',
+        revision: 0,
+      });
       expect(listTasks(paths)).toHaveLength(1);
       execFileSync(nodeBin, ['dist/index.js', 'reset', 'state', '--yes'], { cwd: repoRoot, env });
       expect(listTasks(paths)).toHaveLength(0);
