@@ -4,8 +4,8 @@
   "forbiddenPrefixes": ["dist/dashboard/node_modules/"],
   "requiredPaths": ["dist/dashboard/server.js"],
   "metrics": {
-    "packageSize": 685486,
-    "unpackedSize": 2584586,
-    "entryCount": 184
+    "packageSize": 770241,
+    "unpackedSize": 2984038,
+    "entryCount": 204
   }
 }

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -12,7 +13,9 @@ import {
   filterAgents,
   loadOpenClawConfig,
   registerAgents,
+  runOnboard,
   seedRules,
+  toSkillRegistrationResult,
   type OpenClawAgent,
   type OpenClawConfig,
 } from '../src/onboard.js';
@@ -313,5 +316,142 @@ describe('checkZigrixInPath', () => {
     } finally {
       fs.rmSync(nvmBinDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('onboard managed skill outcomes', () => {
+  let tmpDir: string;
+  let openclawHome: string;
+  const originalHome = process.env.HOME;
+  const originalOpenClawHome = process.env.OPENCLAW_HOME;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zigrix-onboard-skills-'));
+    openclawHome = path.join(tmpDir, '.openclaw');
+    process.env.HOME = tmpDir;
+    process.env.OPENCLAW_HOME = openclawHome;
+
+    fs.mkdirSync(openclawHome, { recursive: true });
+    fs.writeFileSync(path.join(openclawHome, 'openclaw.json'), '{}');
+    const stableBinDir = path.join(tmpDir, '.local', 'bin');
+    fs.mkdirSync(stableBinDir, { recursive: true });
+    fs.writeFileSync(path.join(stableBinDir, 'zigrix'), '#!/bin/sh\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(stableBinDir, 'openclaw'), '#!/bin/sh\n', { mode: 0o755 });
+  });
+
+  afterEach(() => {
+    if (originalHome === undefined) {
+      delete process.env.HOME;
+    } else {
+      process.env.HOME = originalHome;
+    }
+    if (originalOpenClawHome === undefined) {
+      delete process.env.OPENCLAW_HOME;
+    } else {
+      process.env.OPENCLAW_HOME = originalOpenClawHome;
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('reports unchanged managed copies on a steady-state rerun', async () => {
+    const first = await runOnboard({ silent: true, yes: true });
+    const second = await runOnboard({ silent: true, yes: true });
+
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+    expect(second.skillsResult?.synchronized).toHaveLength(0);
+    expect(second.skillsResult?.unchanged).toContain('oz');
+    expect(second.skillsResult?.outcomes.every((outcome) => outcome.status === 'unchanged')).toBe(true);
+    expect(second.skillsRegistered).toContain('oz');
+    expect(second.skillsSkipped).toContain('oz');
+  });
+
+  it('excludes successful removals from resulting registration claims', () => {
+    const result = toSkillRegistrationResult({
+      ok: true,
+      outcomes: [
+        {
+          skill: 'zigrix-present',
+          status: 'unchanged',
+          resultingState: 'present',
+        },
+        {
+          skill: 'zigrix-removed',
+          status: 'synchronized',
+          action: 'remove',
+          resultingState: 'absent',
+        },
+      ],
+      synchronized: ['zigrix-removed'],
+      present: ['zigrix-present'],
+      removed: ['zigrix-removed'],
+      unchanged: ['zigrix-present'],
+      conflicts: [],
+      failed: [],
+    });
+
+    expect(result.registered).toEqual(['zigrix-present']);
+    expect(result.registered).not.toContain('zigrix-removed');
+    expect(result.removed).toEqual(['zigrix-removed']);
+    expect(result.skipped).toEqual(['zigrix-present']);
+  });
+
+  it('returns ok=false and preserves managed user drift', async () => {
+    await runOnboard({ silent: true, yes: true });
+    const target = path.join(openclawHome, 'skills', 'oz', 'SKILL.md');
+    const userContent = `${fs.readFileSync(target, 'utf8')}\nuser drift\n`;
+    fs.writeFileSync(target, userContent);
+
+    const result = await runOnboard({ silent: true, yes: true });
+    const outcome = result.skillsResult?.outcomes.find((item) => item.skill === 'oz');
+
+    expect(result.ok).toBe(false);
+    expect(outcome).toMatchObject({
+      status: 'conflict',
+      code: 'managed_target_conflict',
+    });
+    expect(result.skillsFailed).toContain('oz');
+    expect(fs.readFileSync(target, 'utf8')).toBe(userContent);
+  });
+
+  it('returns ok=false when skill synchronization fails', async () => {
+    fs.writeFileSync(path.join(openclawHome, 'skills'), 'occupied');
+
+    const result = await runOnboard({ silent: true, yes: true });
+
+    expect(result.ok).toBe(false);
+    expect(result.skillsResult?.failed).toEqual(['*']);
+    expect(result.skillsResult?.outcomes).toEqual([
+      expect.objectContaining({ skill: '*', status: 'failed', code: 'skill_sync_failed' }),
+    ]);
+  });
+
+  it('exits non-zero from the CLI when a skill conflict makes onboarding not ready', () => {
+    const target = path.join(openclawHome, 'skills', 'oz', 'SKILL.md');
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, '# user-owned skill\n');
+
+    const cli = spawnSync(
+      process.execPath,
+      ['dist/index.js', 'onboard', '--yes', '--json'],
+      {
+        cwd: process.cwd(),
+        encoding: 'utf8',
+        env: { ...process.env, HOME: tmpDir, OPENCLAW_HOME: openclawHome },
+      },
+    );
+    const result = JSON.parse(cli.stdout) as {
+      ok: boolean;
+      skillsResult: { outcomes: Array<{ skill: string; status: string }> };
+    };
+
+    expect(cli.error).toBeUndefined();
+    expect(cli.signal).toBeNull();
+    expect(cli.status).not.toBe(0);
+    expect(result.ok).toBe(false);
+    expect(result.skillsResult.outcomes).toContainEqual(
+      expect.objectContaining({ skill: 'oz', status: 'conflict' }),
+    );
+    expect(fs.readFileSync(target, 'utf8')).toBe('# user-owned skill\n');
   });
 });

@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const allowedExtensions = new Set(['.md', '.ts', '.tsx', '.js', '.json', '.sh']);
-const ignoredDirs = new Set(['.git', 'node_modules', 'dist', '.next', 'coverage', '.scratch']);
+const ignoredDirs = new Set(['.git', '.gjc', 'node_modules', 'dist', '.next', 'coverage', '.scratch']);
 const ignoredFiles = new Set(['tests/reference-hygiene.test.ts']);
 const blockedPatterns: Array<{ label: string; regex: RegExp }> = [
   { label: 'owner absolute path leak', regex: /\/Users\/janos\// },

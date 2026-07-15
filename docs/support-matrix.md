@@ -1,5 +1,17 @@
 # Support Matrix
 
+## Canonical OpenClaw compatibility
+
+`support/openclaw-versions.json` is the sole authority for supported OpenClaw skill layouts. The delimited table below mirrors it exactly. A listed version is an exact version, not a minimum, prefix, or implied range.
+
+<!-- BEGIN OPENCLAW SUPPORT MATRIX -->
+| OpenClaw version | Skill layout |
+|---|---|
+| 2026.4.26 | managed-real-copy |
+<!-- END OPENCLAW SUPPORT MATRIX -->
+
+Managed-copy support means Zigrix registers skills as real directories and keeps loader-invisible provenance for safe adoption, migration, update, removal, conflict detection, and recovery. OpenClaw absent remains supported for the standalone CLI; no unlisted OpenClaw release is claimed.
+
 ## Current target
 
 | Area | Status | Notes |
@@ -36,6 +48,6 @@
 - shell environment capable of running `install.sh`
 
 ## OpenClaw-specific notes
-- canonical onboarding should make `zigrix` reachable from the OpenClaw gateway-visible PATH
-- canonical onboarding should register the Zigrix skill-pack for OpenClaw
-- core Zigrix commands should still avoid hard dependency on OpenClaw internals
+- canonical onboarding makes `zigrix` reachable from the OpenClaw gateway-visible PATH, using a CLI symlink only when needed
+- canonical onboarding registers the Zigrix skill pack as managed real directories; skill registration is not a symlink mechanism
+- core Zigrix commands avoid a hard dependency on OpenClaw internals

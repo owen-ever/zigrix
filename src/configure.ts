@@ -73,6 +73,7 @@ export async function runConfigure(options: RunConfigureOptions): Promise<Config
   const sections: Section[] = options.sections && options.sections.length > 0
     ? (options.sections as Section[])
     : [...ALL_SECTIONS];
+  const skillsExplicitlyRequested = options.sections?.includes('skills') ?? false;
 
   let agentsRegistered: string[] = [];
   let agentsRemoved: string[] = [];
@@ -203,17 +204,44 @@ export async function runConfigure(options: RunConfigureOptions): Promise<Config
   if (sections.includes('skills')) {
     const openclawHome = detectOpenClawHome();
     if (fs.existsSync(openclawHome)) {
-      skillsResult = registerSkills(openclawHome);
-      if (skillsResult.registered.length > 0) {
-        log(`✅ Skills registered: ${skillsResult.registered.join(', ')}`);
+      skillsResult = registerSkills(openclawHome, paths.baseDir);
+      if (skillsResult.synchronized.length > 0) {
+        const synchronized = skillsResult.outcomes
+          .filter((outcome) => outcome.status === 'synchronized')
+          .map((outcome) => `${outcome.skill} (${outcome.action})`);
+        log(`✅ Skills synchronized: ${synchronized.join(', ')}`);
       }
-      if (skillsResult.skipped.length > 0) {
-        log(`⏭️  Skills unchanged: ${skillsResult.skipped.join(', ')}`);
+      if (skillsResult.unchanged.length > 0) {
+        log(`⏭️  Skills unchanged: ${skillsResult.unchanged.join(', ')}`);
       }
-      for (const f of skillsResult.failed) {
-        warnings.push(`Skill failed: ${f}`);
-        log(`⚠️  ${warnings[warnings.length - 1]}`);
+      for (const outcome of skillsResult.outcomes) {
+        if (outcome.status === 'conflict' || outcome.status === 'failed') {
+          const warning = `Skill ${outcome.status}: ${outcome.skill}: ${outcome.code ?? 'skill_sync_failed'}${outcome.message ? ` — ${outcome.message}` : ''}`;
+          warnings.push(warning);
+          log(`⚠️  ${warning}`);
+        }
       }
+    } else if (skillsExplicitlyRequested) {
+      skillsResult = {
+        ok: false,
+        outcomes: [{
+          skill: '*',
+          status: 'failed',
+          code: 'openclaw_home_not_found',
+          message: `OpenClaw home not found: ${openclawHome}`,
+        }],
+        synchronized: [],
+        unchanged: [],
+        present: [],
+        removed: [],
+        conflicts: [],
+        failed: ['*'],
+        registered: [],
+        skipped: [],
+      };
+      const warning = `Skill failed: *: openclaw_home_not_found — OpenClaw home not found: ${openclawHome}`;
+      warnings.push(warning);
+      log(`⚠️  ${warning}`);
     } else {
       log('ℹ️  OpenClaw not detected — skill registration skipped.');
     }
@@ -225,7 +253,7 @@ export async function runConfigure(options: RunConfigureOptions): Promise<Config
   }
 
   return {
-    ok: true,
+    ok: skillsResult?.ok ?? true,
     action: 'configure',
     configPath,
     sections,

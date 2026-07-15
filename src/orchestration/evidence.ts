@@ -1,10 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { appendEvent, nowIso } from '../state/events.js';
+import { readAcceptedEvidence } from '../state/task-evidence-store.js';
 import { type ZigrixPaths, ensureBaseState } from '../state/paths.js';
-import { type ZigrixTask, loadTask, rebuildIndex } from '../state/tasks.js';
-import { resolveRequiredAgents } from './worker.js';
+import { readTaskMetadata } from '../state/task-store.js';
+import { completeWorker } from './worker.js';
 
 export type VerificationMapping = {
   dod: string;
@@ -19,8 +19,7 @@ function readTranscript(transcriptPath: string, limit = 40): Array<Record<string
     .slice(-limit)
     .flatMap((line) => {
       try {
-        const parsed = JSON.parse(line) as Record<string, unknown>;
-        return [parsed];
+        return [JSON.parse(line) as Record<string, unknown>];
       } catch {
         return [];
       }
@@ -37,38 +36,10 @@ function extractEvidence(rows: Array<Record<string, unknown>>): Record<string, u
   return { lastAssistant, toolResults: toolResults.slice(-3) };
 }
 
-function resolveQaAgentId(task: ZigrixTask): string | null {
-  if (typeof task.qaAgentId === 'string' && task.qaAgentId.trim().length > 0) {
-    return task.qaAgentId.trim();
-  }
-
-  const roleMap = task.roleAgentMap;
-  if (roleMap && typeof roleMap === 'object') {
-    const qaAgents = (roleMap as Record<string, unknown>).qa;
-    if (Array.isArray(qaAgents) && qaAgents.length > 0) {
-      const fromRoleMap = String(qaAgents[0]).trim();
-      if (fromRoleMap.length > 0) return fromRoleMap;
-    }
-  }
-
-  const required = Array.isArray(task.requiredAgents) ? task.requiredAgents : [];
-  if (required.length === 1) {
-    const only = String(required[0]).trim();
-    if (only.length > 0) return only;
-  }
-
-  const orchestratorId = typeof task.orchestratorId === 'string' && task.orchestratorId.trim().length > 0
-    ? task.orchestratorId.trim()
-    : null;
-  const fallback = required.find((agentId) => String(agentId).trim().length > 0 && String(agentId).trim() !== orchestratorId);
-  return fallback ? String(fallback).trim() : null;
-}
-
 function sanitizeVerificationMapping(mapping: VerificationMapping): VerificationMapping | null {
   const dod = mapping.dod.trim();
   const test = mapping.test.trim();
-  if (!dod || !test) return null;
-  return { dod, test };
+  return dod && test ? { dod, test } : null;
 }
 
 function collectVerificationMappings(evidence: Record<string, unknown>): VerificationMapping[] {
@@ -78,9 +49,11 @@ function collectVerificationMappings(evidence: Record<string, unknown>): Verific
   if (!Array.isArray(rawMappings)) return [];
   return rawMappings.flatMap((item) => {
     if (!item || typeof item !== 'object' || Array.isArray(item)) return [];
-    const dod = typeof (item as Record<string, unknown>).dod === 'string' ? String((item as Record<string, unknown>).dod) : '';
-    const test = typeof (item as Record<string, unknown>).test === 'string' ? String((item as Record<string, unknown>).test) : '';
-    const sanitized = sanitizeVerificationMapping({ dod, test });
+    const row = item as Record<string, unknown>;
+    const sanitized = sanitizeVerificationMapping({
+      dod: typeof row.dod === 'string' ? row.dod : '',
+      test: typeof row.test === 'string' ? row.test : '',
+    });
     return sanitized ? [sanitized] : [];
   });
 }
@@ -90,6 +63,7 @@ export function collectEvidence(paths: ZigrixPaths, params: {
   agentId: string;
   runId?: string;
   unitId?: string;
+  assignmentEpoch?: number;
   sessionKey?: string;
   sessionId?: string;
   transcript?: string;
@@ -100,11 +74,15 @@ export function collectEvidence(paths: ZigrixPaths, params: {
   testCases?: string[];
   verificationMappings?: VerificationMapping[];
   limit?: number;
+  expectedRevision?: number;
+  commandId?: string;
 }): Record<string, unknown> | null {
   ensureBaseState(paths);
-  const task = loadTask(paths, params.taskId);
-  if (!task) return null;
-  const transcriptRows = params.transcript ? readTranscript(path.resolve(params.transcript), params.limit ?? 40) : [];
+  if (!readTaskMetadata(paths, params.taskId)) return null;
+
+  const transcriptRows = params.transcript
+    ? readTranscript(path.resolve(params.transcript), params.limit ?? 40)
+    : [];
   const extracted = extractEvidence(transcriptRows);
   if (params.summary) {
     extracted.summary = params.summary;
@@ -116,104 +94,143 @@ export function collectEvidence(paths: ZigrixPaths, params: {
   const dodItems = (params.dodItems ?? []).map((item) => item.trim()).filter(Boolean);
   const testCases = (params.testCases ?? []).map((item) => item.trim()).filter(Boolean);
   const verificationMappings = (params.verificationMappings ?? [])
-    .map((mapping) => sanitizeVerificationMapping(mapping))
-    .filter((mapping): mapping is VerificationMapping => Boolean(mapping));
+    .map(sanitizeVerificationMapping)
+    .filter((mapping): mapping is VerificationMapping => mapping !== null);
   if (dodItems.length || testCases.length || verificationMappings.length) {
-    extracted.verification = {
-      dodItems,
-      testCases,
-      mappings: verificationMappings,
-    };
+    extracted.verification = { dodItems, testCases, mappings: verificationMappings };
   }
 
-  const outDir = path.join(paths.evidenceDir, params.taskId);
-  fs.mkdirSync(outDir, { recursive: true });
-  const outPath = path.join(outDir, `${params.agentId}.json`);
-  const payload = {
-    ts: nowIso(), taskId: params.taskId, agentId: params.agentId, unitId: params.unitId ?? null,
-    runId: params.runId ?? '', sessionKey: params.sessionKey ?? null, sessionId: params.sessionId ?? null,
-    transcriptPath: params.transcript ? path.resolve(params.transcript) : null, evidence: extracted,
-  };
-  fs.writeFileSync(outPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
-  appendEvent(paths.eventsFile, {
-    event: 'evidence_collected', taskId: params.taskId, phase: 'verification', actor: params.agentId, status: 'IN_PROGRESS', unitId: params.unitId ?? null,
-    sessionKey: params.sessionKey ?? null, payload: { agentId: params.agentId, runId: params.runId ?? '', evidencePath: outPath },
+  const transcriptPath = params.transcript ? path.resolve(params.transcript) : null;
+  return completeWorker(paths, {
+    taskId: params.taskId,
+    agentId: params.agentId,
+    sessionKey: params.sessionKey ?? '',
+    sessionId: params.sessionId,
+    runId: params.runId ?? '',
+    unitId: params.unitId,
+    assignmentEpoch: params.assignmentEpoch,
+    evidence: {
+      schemaVersion: 1,
+      agentId: params.agentId,
+      unitId: params.unitId ?? null,
+      runId: params.runId ?? '',
+      sessionKey: params.sessionKey ?? null,
+      sessionId: params.sessionId ?? null,
+      transcriptPath,
+      evidence: extracted,
+    },
+    expectedRevision: params.expectedRevision,
+    commandId: params.commandId,
   });
-  rebuildIndex(paths);
-  return { ok: true, taskId: params.taskId, agentId: params.agentId, evidencePath: outPath, sessionId: params.sessionId ?? null, unitId: params.unitId ?? null };
 }
 
-export function mergeEvidence(paths: ZigrixPaths, params: { taskId: string; requiredAgents?: string[]; requireQa?: boolean }): Record<string, unknown> | null {
-  const task = loadTask(paths, params.taskId);
-  if (!task) return null;
-  const taskDir = path.join(paths.evidenceDir, params.taskId);
-  fs.mkdirSync(taskDir, { recursive: true });
-  const files = fs.readdirSync(taskDir).filter((name) => name.endsWith('.json') && name !== '_merged.json').sort();
-  const items = files.flatMap((file) => {
-    try {
-      const data = JSON.parse(fs.readFileSync(path.join(taskDir, file), 'utf8')) as Record<string, unknown>;
-      const agentId = String(data.agentId ?? path.basename(file, '.json'));
-      return [{ agentId, unitId: data.unitId, runId: data.runId, sessionKey: data.sessionKey, sessionId: data.sessionId, transcriptPath: data.transcriptPath, evidence: data.evidence ?? {} }];
-    } catch {
-      return [];
-    }
-  });
-  const presentAgents = [...new Set(items.map((item) => String(item.agentId)))].sort();
-  const requiredAgents = [...(params.requiredAgents?.length ? params.requiredAgents : resolveRequiredAgents(task))];
-  const missingAgents = requiredAgents.filter((agentId) => !presentAgents.includes(agentId));
-  const qaAgentId = resolveQaAgentId(task);
-  const qaPresent = qaAgentId ? presentAgents.includes(qaAgentId) : false;
-  const qaRequiredSatisfied = !(params.requireQa ?? false) || (qaAgentId !== null && qaPresent);
+export function mergeEvidence(paths: ZigrixPaths, params: {
+  taskId: string;
+  requiredAgents?: string[];
+  requireQa?: boolean;
+  qaAgentId?: string;
+}): Record<string, unknown> | null {
+  const snapshot = readTaskMetadata(paths, params.taskId);
+  if (!snapshot) return null;
 
+  const missingUnits = snapshot.units
+    .filter((unit) => unit.state !== 'DONE' || !unit.acceptedSubmissionId)
+    .map((unit) => ({ id: unit.id, title: unit.title, state: unit.state, owner: unit.owner }));
+  const accepted = missingUnits.length === 0 && snapshot.units.length > 0
+    ? readAcceptedEvidence(paths, snapshot)
+    : [];
+  const identityDiagnostics: Array<Record<string, unknown>> = [];
+  const items = accepted.map(({ unitId, submission, artifact }) => {
+    const payload = artifact.payload && typeof artifact.payload === 'object' && !Array.isArray(artifact.payload)
+      ? artifact.payload as Record<string, unknown>
+      : {};
+    const unit = snapshot.units.find((candidate) => candidate.id === unitId);
+    const assignment = unit?.assignments.find((candidate) => candidate.epoch === submission.assignmentEpoch);
+    const agentId = assignment?.agentId ?? '';
+    if (!assignment) {
+      identityDiagnostics.push({
+        unitId,
+        submissionId: submission.id,
+        assignmentEpoch: submission.assignmentEpoch,
+        issue: 'accepted submission has no stored assignment binding',
+      });
+    } else if (typeof payload.agentId === 'string' && payload.agentId !== assignment.agentId) {
+      identityDiagnostics.push({
+        unitId,
+        submissionId: submission.id,
+        assignmentEpoch: submission.assignmentEpoch,
+        issue: 'payload agentId differs from stored assignment binding',
+        payloadAgentId: payload.agentId,
+        storedAgentId: assignment.agentId,
+      });
+    }
+    return {
+      agentId,
+      unitId,
+      submissionId: submission.id,
+      assignmentEpoch: submission.assignmentEpoch,
+      digest: submission.digest,
+      artifactPath: submission.artifactPath,
+      evidence: payload.evidence && typeof payload.evidence === 'object' ? payload.evidence : payload,
+    };
+  });
+  const presentAgents = [...new Set(items.map((item) => item.agentId).filter(Boolean))].sort();
+  const requiredAgents = [...new Set(
+    params.requiredAgents?.length ? params.requiredAgents : snapshot.requiredAgents,
+  )].sort();
+  const missingAgents = requiredAgents.filter((agentId) => !presentAgents.includes(agentId));
+  const qaAgentId = params.qaAgentId?.trim() || null;
+  const qaPresent = qaAgentId !== null && presentAgents.includes(qaAgentId);
   const qaVerificationMappings = qaAgentId
     ? items
-      .filter((item) => String(item.agentId) === qaAgentId)
+      .filter((item) => item.agentId === qaAgentId)
       .flatMap((item) => collectVerificationMappings(item.evidence as Record<string, unknown>))
     : [];
   const qaVerification = {
     required: Boolean(params.requireQa),
     mappingCount: qaVerificationMappings.length,
     mappings: qaVerificationMappings,
-    complete: !(params.requireQa ?? false) || !qaPresent || qaVerificationMappings.length > 0,
+    complete: !(params.requireQa ?? false) ||
+      (qaAgentId !== null && qaPresent && qaVerificationMappings.length > 0),
   };
-
-  const complete = missingAgents.length === 0 && qaRequiredSatisfied && qaVerification.complete;
+  const complete = snapshot.units.length > 0 &&
+    missingUnits.length === 0 &&
+    missingAgents.length === 0 &&
+    identityDiagnostics.every((diagnostic) => diagnostic.issue !== 'accepted submission has no stored assignment binding') &&
+    qaVerification.complete;
   const merged = {
-    ts: nowIso(),
+    schemaVersion: 1,
+    derivedAt: new Date().toISOString(),
     taskId: params.taskId,
+    revision: snapshot.revision,
     requiredAgents,
     presentAgents,
     missingAgents,
+    missingUnits,
     qaAgentId,
     qaPresent,
     qaVerification,
+    identityDiagnostics,
     complete,
     items,
   };
+
+  const taskDir = path.join(paths.evidenceDir, params.taskId);
+  fs.mkdirSync(taskDir, { recursive: true });
   const outPath = path.join(taskDir, '_merged.json');
   fs.writeFileSync(outPath, `${JSON.stringify(merged, null, 2)}\n`, 'utf8');
-  appendEvent(paths.eventsFile, {
-    event: 'evidence_merged', taskId: params.taskId, phase: 'verification', actor: 'zigrix', status: complete ? 'DONE_PENDING_REPORT' : 'IN_PROGRESS',
-    payload: {
-      requiredAgents,
-      missingAgents,
-      complete,
-      mergedPath: outPath,
-      qaPresent,
-      qaVerificationComplete: qaVerification.complete,
-      qaVerificationMappingCount: qaVerification.mappingCount,
-    },
-  });
-  rebuildIndex(paths);
   return {
     ok: true,
     taskId: params.taskId,
     complete,
     missingAgents,
+    missingUnits,
     qaAgentId,
     qaPresent,
     qaVerificationComplete: qaVerification.complete,
     qaVerificationMappingCount: qaVerification.mappingCount,
+    identityDiagnostics,
     mergedPath: outPath,
+    revision: snapshot.revision,
   };
 }

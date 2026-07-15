@@ -15,6 +15,10 @@ import { loadConfig, writeConfigFile, writeDefaultConfig } from './config/load.j
 import type { ZigrixConfig } from './config/schema.js';
 import { ensureBaseState, resolvePaths, type ZigrixPaths } from './state/paths.js';
 import { rebuildIndex } from './state/tasks.js';
+import {
+  synchronizeSkills,
+  type SkillSynchronizationResult,
+} from './openclaw/skill-sync.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -60,10 +64,9 @@ export interface PathStabilizeResult {
   warning: string | null;
 }
 
-export interface SkillRegistrationResult {
+export interface SkillRegistrationResult extends SkillSynchronizationResult {
   registered: string[];
   skipped: string[];
-  failed: string[];
 }
 
 export interface OnboardResult {
@@ -84,6 +87,7 @@ export interface OnboardResult {
   skillsRegistered: string[];
   skillsSkipped: string[];
   skillsFailed: string[];
+  skillsResult: SkillRegistrationResult | null;
   pathStabilized: PathStabilizeResult;
   openclawPathStabilized: PathStabilizeResult;
   warnings: string[];
@@ -818,94 +822,68 @@ export function ensureOpenClawInPath(opts?: {
 /**
  * Find the skills/ directory bundled with this zigrix package.
  */
-export function resolveSkillsDir(): string | null {
+export function resolveSkillsDir(moduleUrl: string = import.meta.url): string | null {
   try {
-    const thisFile = fileURLToPath(import.meta.url);
-    let dir = path.dirname(thisFile);
-    // Walk up to find the package root (where skills/ lives)
-    for (let i = 0; i < 5; i++) {
-      const skillsCandidate = path.join(dir, 'skills');
-      const pkgCandidate = path.join(dir, 'package.json');
-      if (fs.existsSync(pkgCandidate) && fs.existsSync(skillsCandidate)) {
-        return skillsCandidate;
-      }
-      dir = path.dirname(dir);
+    const supportManifest = fileURLToPath(
+      new URL('../support/openclaw-versions.json', moduleUrl),
+    );
+    const packageRoot = path.dirname(path.dirname(supportManifest));
+    const skillsCandidate = path.join(packageRoot, 'skills');
+    const manifestStat = fs.lstatSync(supportManifest);
+    const skillsStat = fs.lstatSync(skillsCandidate);
+
+    if (!manifestStat.isFile() || !skillsStat.isDirectory()) {
+      return null;
     }
+
+    return skillsCandidate;
   } catch {
-    // ignore
+    return null;
   }
-  return null;
+}
+
+export function toSkillRegistrationResult(
+  result: SkillSynchronizationResult,
+): SkillRegistrationResult {
+  return {
+    ...result,
+    registered: [...result.present],
+    skipped: [...result.unchanged],
+  };
 }
 
 /**
- * Register bundled Zigrix OpenClaw skills into OpenClaw's skills directory.
- * Creates symlinks from ~/.openclaw/skills/<skill-name> → zigrix/skills/<skill-name>.
- * Idempotent: skips skills that already exist (unless they point elsewhere).
+ * Reconcile bundled Zigrix skills as managed real copies in OpenClaw's skills directory.
  */
-export function registerSkills(openclawHome: string): SkillRegistrationResult {
-  const registered: string[] = [];
-  const skipped: string[] = [];
-  const failed: string[] = [];
-
+export function registerSkills(openclawHome: string, baseDir?: string): SkillRegistrationResult {
   const skillsSource = resolveSkillsDir();
   if (!skillsSource) {
-    return { registered, skipped, failed: ['Could not locate zigrix skills directory'] };
-  }
-
-  const openclawSkillsDir = path.join(openclawHome, 'skills');
-  try {
-    fs.mkdirSync(openclawSkillsDir, { recursive: true });
-  } catch (e) {
     return {
-      registered,
-      skipped,
-      failed: [
-        `Could not create ${openclawSkillsDir}: ${e instanceof Error ? e.message : String(e)}`,
-      ],
+      ok: false,
+      outcomes: [{
+        skill: '*',
+        status: 'failed',
+        code: 'skills_source_not_found',
+        message: 'Could not locate zigrix skills directory',
+      }],
+      synchronized: [],
+      present: [],
+      removed: [],
+      unchanged: [],
+      conflicts: [],
+      failed: ['*'],
+      registered: [],
+      skipped: [],
     };
   }
 
-  let skillDirs: string[];
-  try {
-    skillDirs = fs.readdirSync(skillsSource).filter((name) => {
-      const full = path.join(skillsSource, name);
-      return fs.statSync(full).isDirectory() && fs.existsSync(path.join(full, 'SKILL.md'));
-    });
-  } catch {
-    return { registered, skipped, failed: [`Could not read skills directory at ${skillsSource}`] };
-  }
-
-  for (const skillName of skillDirs) {
-    const source = path.join(skillsSource, skillName);
-    const target = path.join(openclawSkillsDir, skillName);
-
-    try {
-      // Check if already exists
-      if (fs.existsSync(target)) {
-        // Check if it's already pointing to our source
-        try {
-          const existing = fs.readlinkSync(target);
-          if (path.resolve(existing) === path.resolve(source)) {
-            skipped.push(skillName);
-            continue;
-          }
-        } catch {
-          // Not a symlink — skip (user may have their own copy)
-          skipped.push(skillName);
-          continue;
-        }
-        // Points elsewhere — update it
-        fs.unlinkSync(target);
-      }
-
-      fs.symlinkSync(source, target);
-      registered.push(skillName);
-    } catch (e) {
-      failed.push(`${skillName}: ${e instanceof Error ? e.message : String(e)}`);
-    }
-  }
-
-  return { registered, skipped, failed };
+  const resolvedBaseDir = baseDir ?? resolvePaths(loadConfig().config).baseDir;
+  const result = synchronizeSkills({
+    skillsSource,
+    skillsRoot: path.join(openclawHome, 'skills'),
+    baseDir: resolvedBaseDir,
+  });
+  return toSkillRegistrationResult(result);
 }
 
 // ─── Interactive agent selection ──────────────────────────────────────────────
@@ -1336,38 +1314,43 @@ export async function runOnboard(options: RunOnboardOptions): Promise<OnboardRes
     }
   }
 
-  // 8. Register bundled OpenClaw skills (symlink bundled skill dirs)
+  // 8. Reconcile bundled OpenClaw skills as managed real copies
   let skillsRegistered: string[] = [];
   let skillsSkipped: string[] = [];
   let skillsFailed: string[] = [];
+  let skillsResult: SkillRegistrationResult | null = null;
   const openclawSkillsDir = path.join(openclawHome, 'skills');
 
   if (openclawExists) {
-    const skillResult = registerSkills(openclawHome);
-    skillsRegistered = skillResult.registered;
-    skillsSkipped = skillResult.skipped;
-    skillsFailed = skillResult.failed;
+    skillsResult = registerSkills(openclawHome, paths.baseDir);
+    skillsRegistered = skillsResult.registered;
+    skillsSkipped = skillsResult.unchanged;
+    skillsFailed = [...skillsResult.conflicts, ...skillsResult.failed];
 
-    if (skillsRegistered.length > 0) {
-      log(`✅ Skills registered: ${skillsRegistered.join(', ')}`);
+    const synchronized = skillsResult.outcomes
+      .filter((outcome) => outcome.status === 'synchronized')
+      .map((outcome) => `${outcome.skill} (${outcome.action})`);
+    if (synchronized.length > 0) {
+      log(`✅ Skills synchronized: ${synchronized.join(', ')}`);
     }
     if (skillsSkipped.length > 0) {
-      log(`⏭️  Skills already registered (skipped): ${skillsSkipped.join(', ')}`);
+      log(`⏭️  Skills unchanged: ${skillsSkipped.join(', ')}`);
     }
-    if (skillsFailed.length > 0) {
-      for (const f of skillsFailed) {
-        warnings.push(`Skill registration failed: ${f}`);
-        log(`⚠️  ${warnings[warnings.length - 1]}`);
+    for (const outcome of skillsResult.outcomes) {
+      if (outcome.status === 'conflict' || outcome.status === 'failed') {
+        const warning = `Skill ${outcome.status}: ${outcome.skill}: ${outcome.code ?? 'skill_sync_failed'}${outcome.message ? ` — ${outcome.message}` : ''}`;
+        warnings.push(warning);
+        log(`⚠️  ${warning}`);
       }
     }
   } else {
-    log('ℹ️  OpenClaw not detected — skill registration skipped.');
+    log('ℹ️  OpenClaw not detected — skill synchronization skipped.');
   }
 
   const openclawSkillsDirExists = fs.existsSync(openclawSkillsDir);
 
   return {
-    ok: true,
+    ok: skillsResult?.ok ?? true,
     action: 'onboard',
     baseDir: paths.baseDir,
     workspaceBaseDir: nextConfig.workspace.projectsBaseDir,
@@ -1384,6 +1367,7 @@ export async function runOnboard(options: RunOnboardOptions): Promise<OnboardRes
     skillsRegistered,
     skillsSkipped,
     skillsFailed,
+    skillsResult,
     pathStabilized: pathResult,
     openclawPathStabilized: openclawPathResult,
     warnings,

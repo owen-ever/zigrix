@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
 import path from 'node:path';
 import os from 'node:os';
 
@@ -234,6 +236,7 @@ export type ZigrixTaskConversationData = {
   openclawAvailable: boolean;
 };
 
+type TaskCliInvoker = (args: string[]) => Promise<LooseRecord>;
 type ToolInvoker = (tool: string, args: LooseRecord) => Promise<unknown>;
 
 // ─── Utilities ────────────────────────────────────────────────────────────────
@@ -312,15 +315,55 @@ function toIsoFromUnknownTimestamp(value: unknown): string | null {
 }
 
 function normalizeEvent(raw: LooseRecord): ZigrixEvent {
-  const ts = toNonEmptyString(raw.ts) ?? toIsoFromUnknownTimestamp(raw.timestamp) ?? undefined;
-  const event = toNonEmptyString(raw.event) ?? toNonEmptyString(raw.action) ?? undefined;
+  const payload = isObject(raw.payload) ? raw.payload : {};
+  const principal = isObject(raw.principal) ? raw.principal : {};
+  const ts =
+    toNonEmptyString(raw.ts) ??
+    toNonEmptyString(raw.at) ??
+    toIsoFromUnknownTimestamp(raw.timestamp) ??
+    undefined;
+  const event =
+    toNonEmptyString(raw.event) ??
+    toNonEmptyString(raw.action) ??
+    toNonEmptyString(raw.command) ??
+    undefined;
   const sessionKey =
     toNonEmptyString(raw.sessionKey) ??
     toNonEmptyString(raw.session_key) ??
     toNonEmptyString(raw.childSessionKey) ??
+    toNonEmptyString(payload.sessionKey) ??
+    toNonEmptyString(principal.sessionKey) ??
     undefined;
-  const runId = toNonEmptyString(raw.runId) ?? toNonEmptyString(raw.run_id) ?? undefined;
-  return { ...(raw as ZigrixEvent), ts, event, sessionKey, runId };
+  const sessionId =
+    toNonEmptyString(raw.sessionId) ??
+    toNonEmptyString(payload.sessionId) ??
+    toNonEmptyString(principal.sessionId) ??
+    undefined;
+  const runId =
+    toNonEmptyString(raw.runId) ??
+    toNonEmptyString(raw.run_id) ??
+    toNonEmptyString(payload.runId) ??
+    toNonEmptyString(principal.runId) ??
+    undefined;
+  const agentId =
+    toNonEmptyString(raw.agentId) ??
+    toNonEmptyString(payload.agentId) ??
+    toNonEmptyString(principal.agentId) ??
+    undefined;
+  return {
+    ...(payload as ZigrixEvent),
+    ...(raw as ZigrixEvent),
+    ts,
+    event,
+    action: event,
+    sessionKey,
+    sessionId,
+    runId,
+    agentId,
+    actor: toNonEmptyString(raw.actor) ?? agentId ?? toNonEmptyString(principal.kind) ?? undefined,
+    status: toNonEmptyString(raw.status) ?? toNonEmptyString(payload.status) ?? undefined,
+    payload,
+  };
 }
 
 function toOptionalPositiveInteger(value: unknown): number | undefined {
@@ -358,17 +401,19 @@ function readAgentIds(config: ZigrixConfigSnapshot | null): string[] {
 // ─── Task status inference ────────────────────────────────────────────────────
 
 function toTaskHistoryStatusEvent(event: ZigrixEvent): string | null {
-  const eventName = String(event.event || event.action || '');
-  if (eventName === 'task_created') return 'OPEN';
-  if (eventName === 'task_started') return 'IN_PROGRESS';
-  if (eventName === 'reported') return 'REPORTED';
-  if (eventName === 'blocked') return 'BLOCKED';
+  const eventName = String(event.event || event.action || '').toUpperCase();
+  if (eventName === 'TASK_CREATED' || eventName === 'CREATE_TASK') return 'OPEN';
+  if (eventName === 'TASK_STARTED' || eventName === 'START') return 'IN_PROGRESS';
+  if (eventName === 'REPORTED' || eventName === 'REPORT') return 'REPORTED';
+  if (eventName === 'BLOCKED' || eventName === 'BLOCK') return 'BLOCKED';
   if (
-    eventName === 'evidence_merged' &&
+    eventName === 'EVIDENCE_MERGED' &&
     String(event.status || '').toUpperCase() === 'DONE_PENDING_REPORT'
   ) {
     return 'DONE_PENDING_REPORT';
   }
+  if (eventName === 'FINALIZE') return 'DONE_PENDING_REPORT';
+  if (eventName === 'RESUME') return 'IN_PROGRESS';
   return null;
 }
 
@@ -469,6 +514,25 @@ function normalizeIndex(index: LooseRecord = {}): {
     DONE_PENDING_REPORT: [],
     REPORTED: [],
   };
+  if (index.schemaVersion === 2 && Array.isArray(index.tasks)) {
+    const tasks = index.tasks.filter((item): item is LooseRecord => isObject(item));
+    const statusBuckets: Record<string, unknown[]> = { ...baseBuckets };
+    const activeTasks: LooseRecord = {};
+    for (const task of tasks) {
+      const taskId = toNonEmptyString(task.taskId);
+      const status = toNonEmptyString(task.status);
+      if (!taskId || !status) continue;
+      (statusBuckets[status] ??= []).push(task);
+      if (status !== 'REPORTED') activeTasks[taskId] = task;
+    }
+    return {
+      updatedAt: toNonEmptyString(index.generatedAt),
+      statusBuckets,
+      activeTasks,
+      recentEvents: [],
+    };
+  }
+
   const rawBuckets = isObject(index.statusBuckets) ? index.statusBuckets : {};
   const statusBuckets: Record<string, unknown[]> = { ...baseBuckets };
   for (const [key, value] of Object.entries(rawBuckets)) {
@@ -632,9 +696,112 @@ function parseSpecSummary(
   };
 }
 
-function parseMetaSummary(taskId: string, specsDir: string): ZigrixTaskDetailData['meta'] {
+function adaptCanonicalTaskMeta(meta: LooseRecord, taskEvents: ZigrixEvent[]): LooseRecord {
+  if (meta.schemaVersion !== 2) return meta;
+
+  const orchestrator = isObject(meta.orchestrator) ? meta.orchestrator : {};
+  const units = Array.isArray(meta.units)
+    ? meta.units.filter((item): item is LooseRecord => isObject(item))
+    : [];
+  const workerSessions: LooseRecord = {};
+  const executionUnits = units.map((unit) => {
+    const assignments = Array.isArray(unit.assignments)
+      ? unit.assignments.filter((item): item is LooseRecord => isObject(item))
+      : [];
+    const currentEpoch = Number(unit.currentAssignmentEpoch);
+    const current = assignments.find((assignment) => Number(assignment.epoch) === currentEpoch);
+    for (const assignment of assignments) {
+      const agentId = toNonEmptyString(assignment.agentId);
+      const sessionKey = toNonEmptyString(assignment.sessionKey);
+      if (!agentId || !sessionKey) continue;
+      workerSessions[agentId] = {
+        unitId: unit.id,
+        assignmentEpoch: assignment.epoch,
+        state: assignment.state,
+        sessionKey,
+        sessionId: toNonEmptyString(assignment.sessionId),
+        runId: toNonEmptyString(assignment.runId),
+      };
+    }
+    const submissions = Array.isArray(unit.submissions)
+      ? unit.submissions.filter((item): item is LooseRecord => isObject(item))
+      : [];
+    return {
+      unitId: unit.id,
+      title: unit.title,
+      status: unit.state,
+      owner: unit.owner,
+      workerAgent: current ? current.agentId : null,
+      assignmentEpoch: current ? current.epoch : null,
+      assignments,
+      submissions,
+      acceptedSubmissionId: unit.acceptedSubmissionId ?? null,
+      workPackages: submissions.map((submission) => ({
+        name: submission.id,
+        status: isObject(submission.decision) ? submission.decision.kind : 'SUBMITTED',
+      })),
+    };
+  });
+
+  const requests = new Map<string, LooseRecord>();
+  const storedRequests = Array.isArray(meta.requests)
+    ? meta.requests.filter((item): item is LooseRecord => isObject(item))
+    : [];
+  for (const request of storedRequests) {
+    const requestId = toNonEmptyString(request.requestId);
+    if (requestId) requests.set(requestId, { ...request });
+  }
+  for (const event of taskEvents) {
+    const command = String(event.event || event.action || '').toUpperCase();
+    const requestId = toNonEmptyString(event.requestId) ??
+      (isObject(event.payload) ? toNonEmptyString(event.payload.requestId) : null);
+    if (!requestId) continue;
+    if (command === 'BLOCK_REQUEST' || command === 'STALE_DETECTED') {
+      requests.set(requestId, {
+        requestId,
+        kind: command,
+        createdAt: event.ts ?? null,
+        reason: event.reason ?? event.payload?.reason ?? null,
+        diagnostic: event.diagnostic ?? event.payload?.diagnostic ?? null,
+      });
+    } else if (
+      command === 'ACK_BLOCK_REQUEST' ||
+      command === 'REJECT_BLOCK_REQUEST' ||
+      command === 'BLOCK'
+    ) {
+      const request = requests.get(requestId);
+      if (request) {
+        request.resolvedAt = event.ts ?? null;
+        request.resolution = command === 'REJECT_BLOCK_REQUEST' ? 'REJECTED' : 'ACKNOWLEDGED';
+        request.resolutionCommandId = event.commandId ?? null;
+      }
+    }
+  }
+  const canonicalRequests = [...requests.values()];
+
+  return {
+    ...meta,
+    orchestratorId: toNonEmptyString(orchestrator.agentId),
+    orchestratorSessionKey: toNonEmptyString(orchestrator.sessionKey),
+    orchestratorSessionId: toNonEmptyString(orchestrator.sessionId),
+    orchestratorBindingEpoch: orchestrator.bindingEpoch ?? null,
+    executionUnits,
+    workerSessions,
+    requests: canonicalRequests,
+    unresolvedRequests: canonicalRequests.filter((request) => !request.resolution),
+  };
+}
+
+function parseMetaSummary(
+  taskId: string,
+  specsDir: string,
+  events: ZigrixEvent[] = [],
+): ZigrixTaskDetailData['meta'] {
   const metaPath = path.join(specsDir, `${taskId}.meta.json`);
-  const data = readJson(metaPath, {});
+  const data = adaptCanonicalTaskMeta(
+    readJson(metaPath, {}),
+    events.filter((event) => event.taskId === taskId),
+  );
   return {
     exists: fs.existsSync(metaPath),
     path: metaPath,
@@ -728,7 +895,10 @@ function parseTaskMetaSessionMap(
   const sessionKeys = new Set<string>();
   const sessionToAgent = new Map<string, string>();
   const metaSessionIdMap = new Map<string, string>();
-  const orchestratorId = toNonEmptyString(meta.orchestratorId);
+  const canonicalOrchestrator = isObject(meta.orchestrator) ? meta.orchestrator : {};
+  const orchestratorId =
+    toNonEmptyString(canonicalOrchestrator.agentId) ??
+    toNonEmptyString(meta.orchestratorId);
 
   const bindSession = (sessionKey: unknown, agentId?: string | null, sessionId?: string | null) => {
     const normalizedSessionKey = toNonEmptyString(sessionKey);
@@ -740,7 +910,26 @@ function parseTaskMetaSessionMap(
     if (sessionId) metaSessionIdMap.set(normalizedSessionKey, sessionId);
   };
 
-  bindSession(meta.orchestratorSessionKey, orchestratorId, toNonEmptyString(meta.orchestratorSessionId));
+  bindSession(
+    canonicalOrchestrator.sessionKey ?? meta.orchestratorSessionKey,
+    orchestratorId,
+    toNonEmptyString(canonicalOrchestrator.sessionId) ??
+      toNonEmptyString(meta.orchestratorSessionId),
+  );
+
+  if (Array.isArray(meta.units)) {
+    for (const unit of meta.units) {
+      if (!isObject(unit) || !Array.isArray(unit.assignments)) continue;
+      for (const assignment of unit.assignments) {
+        if (!isObject(assignment)) continue;
+        bindSession(
+          assignment.sessionKey,
+          toNonEmptyString(assignment.agentId),
+          toNonEmptyString(assignment.sessionId),
+        );
+      }
+    }
+  }
 
   if (isObject(meta.workerSessions)) {
     for (const [agentId, raw] of Object.entries(meta.workerSessions)) {
@@ -1143,6 +1332,94 @@ function createStoreError(code: string, message: string): Error & { code?: strin
   err.code = code;
   return err;
 }
+function resolvePackagedCliEntry(explicitEntry?: string): string {
+  const launcher = process.argv[1] ? path.resolve(process.argv[1]) : '';
+  const configured = explicitEntry || process.env.ZIGRIX_CLI_ENTRY;
+  const candidate = configured
+    ? path.resolve(configured)
+    : path.basename(launcher) === 'index.js' && path.basename(path.dirname(launcher)) === 'dist'
+      ? launcher
+      : path.resolve(path.dirname(launcher), '..', 'index.js');
+
+  let realEntry: string;
+  try {
+    realEntry = fs.realpathSync(candidate);
+  } catch {
+    throw createStoreError('cli_entry_invalid', `Packaged zigrix CLI entry does not exist: ${candidate}`);
+  }
+  const distDir = path.dirname(realEntry);
+  if (path.basename(realEntry) !== 'index.js' || path.basename(distDir) !== 'dist') {
+    throw createStoreError(
+      'cli_entry_invalid',
+      `Packaged zigrix CLI entry must resolve to dist/index.js: ${realEntry}`,
+    );
+  }
+
+  let realLauncher: string;
+  try {
+    realLauncher = fs.realpathSync(launcher);
+  } catch {
+    throw createStoreError('cli_entry_invalid', `Dashboard launcher does not exist: ${launcher}`);
+  }
+  const dashboardRoot = path.join(distDir, 'dashboard');
+  if (realLauncher !== realEntry && !realLauncher.startsWith(`${dashboardRoot}${path.sep}`)) {
+    throw createStoreError(
+      'cli_entry_invalid',
+      'Dashboard launcher and packaged CLI entry are not in the same package layout',
+    );
+  }
+  return realEntry;
+}
+
+function buildTaskCliInvoker(params: {
+  cliEntryPath?: string;
+  zigrixHome: string;
+}): TaskCliInvoker {
+  let resolvedEntry: string | null = null;
+  return (args) => new Promise((resolve, reject) => {
+    try {
+      resolvedEntry ??= resolvePackagedCliEntry(params.cliEntryPath);
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    const cliEntry = resolvedEntry;
+    if (!cliEntry) {
+      reject(createStoreError('cli_entry_invalid', 'Packaged zigrix CLI entry was not resolved'));
+      return;
+    }
+    execFile(
+      process.execPath,
+      [cliEntry, ...args],
+      {
+        encoding: 'utf8',
+        env: { ...process.env, HOME: path.dirname(params.zigrixHome) },
+      },
+      (error, stdout) => {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(stdout.trim()) as unknown;
+        } catch {
+          reject(createStoreError('cli_invalid_response', 'zigrix task CLI returned invalid JSON'));
+          return;
+        }
+
+        if (!isObject(parsed)) {
+          reject(createStoreError('cli_invalid_response', 'zigrix task CLI returned a non-object response'));
+          return;
+        }
+        if (error || parsed.ok !== true) {
+          const errorBody = isObject(parsed.error) ? parsed.error : {};
+          const code = toNonEmptyString(errorBody.code) ?? 'cli_command_failed';
+          const message = toNonEmptyString(errorBody.message) ?? `zigrix task CLI failed: ${code}`;
+          reject(createStoreError(code, message));
+          return;
+        }
+        resolve(parsed);
+      },
+    );
+  });
+}
 
 // ─── Factory ──────────────────────────────────────────────────────────────────
 
@@ -1156,6 +1433,8 @@ export function createZigrixStore(options?: {
   sessionsHistoryLimit?: number;
   invokeTool?: ToolInvoker;
   fetchImpl?: typeof fetch;
+  taskCliEntryPath?: string;
+  invokeTaskCli?: TaskCliInvoker;
 }) {
   const zigrixHome = options?.zigrixHome || getCanonicalConfigHome();
   const zigrixConfig = readZigrixConfigSnapshot(zigrixHome);
@@ -1190,6 +1469,10 @@ export function createZigrixStore(options?: {
       gatewayToken: options?.gatewayToken,
       fetchImpl: options?.fetchImpl,
     });
+  const invokeTaskCli = options?.invokeTaskCli || buildTaskCliInvoker({
+    cliEntryPath: options?.taskCliEntryPath,
+    zigrixHome,
+  });
 
   const sessionsHistoryLimit = toOptionalPositiveInteger(
     options?.sessionsHistoryLimit ?? process.env.SESSIONS_HISTORY_LIMIT,
@@ -1273,7 +1556,7 @@ export function createZigrixStore(options?: {
     const events = readJsonl(paths.eventsPath);
     const snapshot = buildTaskSnapshot(taskId, events, paths.specsDir, { eventLimit: null });
     const spec = parseSpecSummary(taskId, paths.specsDir);
-    const meta = parseMetaSummary(taskId, paths.specsDir);
+    const meta = parseMetaSummary(taskId, paths.specsDir, events);
     const evidence = parseEvidenceSummary(taskId, paths.evidenceDir);
 
     return {
@@ -1386,18 +1669,26 @@ export function createZigrixStore(options?: {
     };
   }
 
-  async function cancelTask(taskId: string): Promise<{ ok: boolean; killedSessions: string[] }> {
-    const events = readJsonl(paths.eventsPath);
-    const taskEvents = events.filter((e) => String(e.taskId || '') === taskId);
-    const currentStatus = inferTaskStatus(taskEvents);
-
-    if (currentStatus !== 'IN_PROGRESS' && currentStatus !== 'OPEN') {
-      throw createStoreError(
-        'task_not_cancellable',
-        `task_not_cancellable(taskId=${taskId}, status=${String(currentStatus || 'unknown')})`,
-      );
+  async function cancelTask(taskId: string): Promise<{
+    ok: true;
+    killedSessions: string[];
+    failedSessions: string[];
+  }> {
+    const request = await invokeTaskCli([
+      'task',
+      'block-request',
+      taskId,
+      '--command-id',
+      `dashboard-cancel-${crypto.randomUUID()}`,
+      '--reason',
+      'user_cancelled',
+      '--json',
+    ]);
+    if (request.ok !== true) {
+      throw createStoreError('cli_invalid_response', 'zigrix block-request did not commit');
     }
 
+    const events = readJsonl(paths.eventsPath);
     const agentIds = getAgentIds();
     const { sessionKeys } = resolveTaskSessionKeys(
       taskId,
@@ -1408,37 +1699,45 @@ export function createZigrixStore(options?: {
       agentIds,
     );
     const killedSessions: string[] = [];
+    const failedSessions: string[] = [];
+    const failureMessages: Record<string, string> = {};
 
-    for (const sk of sessionKeys) {
+    for (const sessionKey of sessionKeys) {
       try {
-        await invokeTool('subagents', { action: 'kill', target: sk });
-      } catch {
-        // best-effort
+        const result = await invokeTool('subagents', { action: 'kill', target: sessionKey });
+        if (
+          isObject(result) &&
+          (result.ok === false || result.status === 'error' || result.status === 'failed')
+        ) {
+          throw new Error(
+            isObject(result.error) && typeof result.error.message === 'string'
+              ? result.error.message
+              : 'subagent kill reported failure',
+          );
+        }
+        killedSessions.push(sessionKey);
+      } catch (error) {
+        failedSessions.push(sessionKey);
+        failureMessages[sessionKey] = error instanceof Error ? error.message : String(error);
       }
-      killedSessions.push(sk);
     }
 
-    const blockedEvent = {
-      ts: new Date().toISOString(),
-      event: 'blocked',
-      taskId,
-      phase: 'execution',
-      status: 'BLOCKED',
-      actor: 'manual',
-      payload: { reason: 'user_cancelled', killedSessions },
-    };
-    fs.appendFileSync(paths.eventsPath, JSON.stringify(blockedEvent) + '\n', 'utf-8');
-
-    // Update meta.json status to BLOCKED
-    const metaFilePath = path.join(paths.specsDir, `${taskId}.meta.json`);
-    const meta = readJson(metaFilePath, {});
-    if (Object.keys(meta).length > 0) {
-      meta.status = 'BLOCKED';
-      meta.updatedAt = new Date().toISOString();
-      fs.writeFileSync(metaFilePath, JSON.stringify(meta, null, 2) + '\n', 'utf-8');
+    if (failedSessions.length > 0) {
+      const error = createStoreError(
+        'session_kill_failed',
+        `Block request committed, but ${failedSessions.length} session kill(s) failed`,
+      ) as Error & {
+        killedSessions?: string[];
+        failedSessions?: string[];
+        failureMessages?: Record<string, string>;
+      };
+      error.killedSessions = killedSessions;
+      error.failedSessions = failedSessions;
+      error.failureMessages = failureMessages;
+      throw error;
     }
 
-    return { ok: true, killedSessions };
+    return { ok: true, killedSessions, failedSessions };
   }
 
   function getTaskSessionFilePaths(taskId: string): string[] {
