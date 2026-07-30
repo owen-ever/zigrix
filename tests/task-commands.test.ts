@@ -25,7 +25,8 @@ import {
 } from '../src/state/task-commands.js';
 import { MAX_UNIT_ID_LENGTH, type CommitResult, type OrchestratorPrincipal, type PendingCommit, type TaskMetadataV2 } from '../src/state/task-model.js';
 import { resolvePaths, type ZigrixPaths } from '../src/state/paths.js';
-import { acquireCreateLock, acquireTaskLock, canonicalJson, digestValue, normalizeLegacyV1, readTaskMetadata, taskStorePaths } from '../src/state/task-store.js';
+import { acquireCreateLock, acquireTaskLock, canonicalJson, digestValue, normalizeLegacyV1, readTaskMetadata, TASK_METADATA_DEFAULT_MAXIMUM_BYTES, TaskMetadataReadLimitError, taskStorePaths } from '../src/state/task-store.js';
+
 import { listTasks, updateTaskStatus } from '../src/state/tasks.js';
 import { verifyState } from '../src/state/verify.js';
 
@@ -1170,5 +1171,18 @@ describe('task command authority and recovery', () => {
     ((tampered.reviewPolicy as Record<string, unknown>).security as Record<string, unknown>).agentIds = ['not-required'];
     fs.writeFileSync(metadataPath, `${JSON.stringify(tampered, null, 2)}\n`);
     expect(() => readTaskMetadata(paths, created.taskId)).toThrow(/requiredAgents/);
+  });
+  it('rejects oversized metadata using fstat before allocating file contents', () => {
+    const paths = makePaths();
+    const snapshot = create(paths, 'metadata-bound');
+    const metadataPath = taskStorePaths(paths, snapshot.taskId).metadata;
+    fs.truncateSync(metadataPath, TASK_METADATA_DEFAULT_MAXIMUM_BYTES + 1);
+    const readSpy = vi.spyOn(fs, 'readFileSync');
+    try {
+      expect(() => readTaskMetadata(paths, snapshot.taskId)).toThrow(TaskMetadataReadLimitError);
+      expect(readSpy).not.toHaveBeenCalled();
+    } finally {
+      readSpy.mockRestore();
+    }
   });
 });

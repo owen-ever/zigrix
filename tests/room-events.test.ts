@@ -130,6 +130,34 @@ describe('room events', () => {
     fs.appendFileSync(path.join(corruptBaseDir, 'rooms', 'room-a', 'events.jsonl'), '{"broken"}\n');
     expect(() => readRoomEvents(corruptBaseDir, 'room-a')).toThrow(/corrupt/i);
   });
+  it('rejects forged room event envelope fields and noncanonical timestamps', () => {
+    for (const changes of [{ extra: true }, { ts: '2026-01-01T00:00:00Z' }]) {
+      const baseDir = setup();
+      seedManifest(baseDir);
+      appendRoomEvent(baseDir, event());
+      const eventsFile = path.join(baseDir, 'rooms', 'room-a', 'events.jsonl');
+      const row = JSON.parse(fs.readFileSync(eventsFile, 'utf8'));
+      fs.writeFileSync(eventsFile, `${JSON.stringify({ ...row, ...changes })}\n`);
+      expect(() => readRoomEvents(baseDir, 'room-a')).toThrow(/Invalid room event timestamp|Invalid room event at sequence/i);
+    }
+  });
+
+  it('refuses room event appends that would exceed the readable log capacity', () => {
+    const baseDir = setup();
+    const taskId = `TASK-${'x'.repeat(250 * 1024)}`;
+    seedManifest(baseDir, 'room-a', taskId);
+    appendRoomEvent(baseDir, event({ taskId }));
+    const eventsFile = path.join(baseDir, 'rooms', 'room-a', 'events.jsonl');
+    const before = fs.readFileSync(eventsFile);
+
+    expect(() => appendRoomEvent(baseDir, event({
+      taskId,
+      phase: 'ROOM_BLOCKED',
+      payload: { stage: 'pre_bind', reason: 'capacity', provider: 'codex' },
+    }))).toThrow(/read limit/i);
+    expect(fs.readFileSync(eventsFile)).toEqual(before);
+    expect(readRoomEvents(baseDir, 'room-a')).toHaveLength(1);
+  });
 
   it('fails closed for sequence, task identity, lease, and lifecycle mismatches', () => {
     const baseDir = setup();

@@ -5,13 +5,15 @@ import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { buildDefaultConfig } from '../src/config/defaults.js';
 import { loadConfig } from '../src/config/load.js';
 import { gatherDoctor, gatherDoctorFailure, renderDoctorText } from '../src/doctor.js';
 import { startOrAttachSupervisor } from '../src/runtime/supervisor.js';
 import { resolvePaths, type ZigrixPaths } from '../src/state/paths.js';
+import { TASK_METADATA_DEFAULT_MAXIMUM_BYTES, TASK_METADATA_SCAN_DEFAULT_MAXIMUM_CANDIDATES } from '../src/state/task-store.js';
+
 
 const temporaryRoots: string[] = [];
 
@@ -210,6 +212,38 @@ describe('doctor readiness', () => {
     expect(report.configConsistency.issues.join('\n')).toContain('evidenceDir collides with tasksDir');
   });
 
+  it('reports bounded projection readiness for oversized task metadata without reading it', async () => {
+    const { paths, loaded } = createState();
+    fs.mkdirSync(paths.tasksDir, { recursive: true });
+    const metadataPath = path.join(paths.tasksDir, 'TASK-20260730-OVERSIZED.meta.json');
+    fs.writeFileSync(metadataPath, '');
+    fs.truncateSync(metadataPath, TASK_METADATA_DEFAULT_MAXIMUM_BYTES + 1);
+    const readSpy = vi.spyOn(fs, 'readFileSync');
+    try {
+      const report = await gatherDoctor(loaded, paths);
+      expect(check(report, 'projection-integrity')).toMatchObject({
+        status: 'warn',
+        reason: 'Task projection check was bounded.',
+      });
+      expect(readSpy).not.toHaveBeenCalledWith(metadataPath, 'utf8');
+    } finally {
+      readSpy.mockRestore();
+    }
+  });
+  it('reports bounded projection readiness when task metadata candidates exceed its budget', async () => {
+    const { paths, loaded } = createState();
+    fs.mkdirSync(paths.tasksDir, { recursive: true });
+    for (let index = 0; index <= TASK_METADATA_SCAN_DEFAULT_MAXIMUM_CANDIDATES; index += 1) {
+      fs.writeFileSync(path.join(paths.tasksDir, `TASK-20260730-${String(index).padStart(3, '0')}.meta.json`), '{"schemaVersion":1}');
+    }
+
+    const report = await gatherDoctor(loaded, paths);
+
+    expect(check(report, 'projection-integrity')).toMatchObject({
+      status: 'warn',
+      reason: 'Task projection check was bounded.',
+    });
+  });
   it('keeps the built CLI doctor at exit 0 even when readiness fails', () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zigrix-doctor-exit-'));
     temporaryRoots.push(home);

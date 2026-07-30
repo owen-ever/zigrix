@@ -9,6 +9,8 @@ import type { ZigrixPaths } from './state/paths.js';
 import { probeSupervisor } from './runtime/supervisor.js';
 import { readRoomManifest } from './runtime/rooms/manifest.js';
 import { buildFreshTaskIndex, readAudit, type TaskIndex } from './state/task-audit.js';
+import { TaskMetadataReadLimitError } from './state/task-store.js';
+
 import { validateTaskIndex } from './state/verify.js';
 
 
@@ -210,8 +212,10 @@ function graphReadiness(paths: ZigrixPaths): ReadinessCheck[] {
       [...persistedIndex.tasks].sort((left, right) => left.taskId.localeCompare(right.taskId)),
     ) !== JSON.stringify([...freshIndex.tasks].sort((left, right) => left.taskId.localeCompare(right.taskId)));
     checks.push(readinessCheck('projection-integrity', stale ? 'warn' : 'ok', stale ? 'Task index is stale.' : undefined, Date.now() - projectionStart));
-  } catch {
-    checks.push(readinessCheck('projection-integrity', 'fail', 'Task projection is invalid.', Date.now() - projectionStart));
+  } catch (error) {
+    checks.push(error instanceof TaskMetadataReadLimitError
+      ? readinessCheck('projection-integrity', 'warn', 'Task projection check was bounded.', Date.now() - projectionStart)
+      : readinessCheck('projection-integrity', 'fail', 'Task projection is invalid.', Date.now() - projectionStart));
   }
   return checks;
 }

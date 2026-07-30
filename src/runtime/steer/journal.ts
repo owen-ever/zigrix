@@ -9,6 +9,8 @@ export type SteerPhase = typeof STEER_PHASES[number];
 export type SteerAckSource = 'provider_ack' | 'operator_assumed';
 export type SteerTransport = 'codex' | 'claude';
 export const STEER_JOURNAL_DEFAULT_MAXIMUM_BYTES = 256 * 1024;
+export const STEER_PAYLOAD_MAXIMUM_BYTES = 32 * 1024;
+const STEER_SENDING_RESERVATION_BYTES = 64 * 1024;
 
 
 export type SteerJournalEvent = {
@@ -115,17 +117,18 @@ function parseEvent(value: unknown, roomId: string): SteerJournalEvent {
   const allowed = new Set([...common, ...phaseFields[event.phase as SteerPhase] ?? []]);
   if (Object.keys(event).some((key) => !allowed.has(key))) throw new Error('Unexpected steer journal event field');
   if (event.schemaVersion !== 1 || event.roomId !== roomId || !Number.isSafeInteger(event.seq) || (event.seq ?? 0) < 1 ||
-      typeof event.steerId !== 'string' || typeof event.idempotencyKey !== 'string' || !/^[a-f0-9]{64}$/.test(event.digest ?? '') ||
+      typeof event.steerId !== 'string' || typeof event.idempotencyKey !== 'string' || event.idempotencyKey.length === 0 || event.idempotencyKey.length > 256 || !/^[a-f0-9]{64}$/.test(event.digest ?? '') ||
       !timestamp(event.at) || !STEER_PHASES.includes(event.phase as SteerPhase) ||
       !Number.isSafeInteger(event.leaseEpoch) || (event.leaseEpoch ?? 0) < 1 ||
       typeof event.recipient !== 'string' || typeof event.actor !== 'string' || event.actor.length === 0 || event.actor.length > 256 ||
       (event.kind !== 'input' && event.kind !== 'interrupt') || !Object.hasOwn(event, 'payload')) throw new Error('Invalid steer journal event');
   const payload = strictCanonicalJsonData(event.payload, 'steer payload');
-  if (event.turnId !== undefined && typeof event.turnId !== 'string') throw new Error('Invalid steer journal turnId');
+  if (Buffer.byteLength(JSON.stringify(payload), 'utf8') > STEER_PAYLOAD_MAXIMUM_BYTES) throw new Error('Steer payload exceeds 32 KiB');
+  if (event.turnId !== undefined && (typeof event.turnId !== 'string' || event.turnId.length > 256)) throw new Error('Invalid steer journal turnId');
   steerTransportForRecipient(event.recipient);
   if (event.steerId !== steerIdFor(roomId, event.idempotencyKey)) throw new Error('Invalid steer journal identity');
   if (event.digest !== digestSteerIntent({ recipient: event.recipient, kind: event.kind, payload, ...(event.turnId === undefined ? {} : { turnId: event.turnId }) })) throw new Error('Invalid steer journal digest');
-  if (event.phase === 'sending' && (!Number.isSafeInteger(event.attempt) || (event.attempt ?? 0) < 1 || typeof event.attemptId !== 'string' || event.attemptId.length === 0 || !timestamp(event.startedAt))) throw new Error('Invalid sending steer journal event');
+  if (event.phase === 'sending' && (!Number.isSafeInteger(event.attempt) || (event.attempt ?? 0) < 1 || typeof event.attemptId !== 'string' || event.attemptId.length === 0 || event.attemptId.length > 256 || !timestamp(event.startedAt))) throw new Error('Invalid sending steer journal event');
   if (event.phase === 'acknowledged' && event.ackSource !== 'provider_ack' && event.ackSource !== 'operator_assumed') throw new Error('Invalid acknowledged steer journal event');
   if ((event.phase === 'rejected' || event.phase === 'delivery_unknown') && typeof event.reason !== 'string') throw new Error('Invalid terminal steer journal event');
   return { ...event, payload } as SteerJournalEvent;
@@ -221,10 +224,16 @@ export function appendSteerJournalWhileLocked(baseDir: string, event: Omit<Steer
   const appended = parseEvent({ ...event, schemaVersion: 1, seq: (events.at(-1)?.seq ?? 0) + 1 }, event.roomId);
   validateJournal([...events, appended], event.roomId);
   const filename = ensureJournalDirectories(baseDir, event.roomId);
+  const serialized = `${JSON.stringify(appended)}\n`;
+  const reservation = appended.phase === 'intent_durable' ? STEER_SENDING_RESERVATION_BYTES : 0;
   const fd = fs.openSync(filename, fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
   try {
-    if (!fs.fstatSync(fd).isFile()) throw new Error('Unsafe steer journal');
-    fs.writeFileSync(fd, `${JSON.stringify(appended)}\n`); fs.fsyncSync(fd);
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw new Error('Unsafe steer journal');
+    if (stat.size + Buffer.byteLength(serialized, 'utf8') + reservation > STEER_JOURNAL_DEFAULT_MAXIMUM_BYTES) {
+      throw new SteerJournalReadLimitError(STEER_JOURNAL_DEFAULT_MAXIMUM_BYTES);
+    }
+    fs.writeFileSync(fd, serialized); fs.fsyncSync(fd);
   } finally { fs.closeSync(fd); }
   fsyncDirectory(path.dirname(filename));
   return appended;

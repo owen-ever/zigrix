@@ -97,6 +97,31 @@ describe('room.list summary', () => {
     await expect(callSupervisorIpc(supervisor.socketPath, token, 'room.list', { taskId: 'MISSING' })).resolves.toMatchObject({ rows: [], truncated: true });
     await supervisor.close();
   });
+  it('classifies invalid nested manifest fields as manifest_invalid', async () => {
+    const paths = setup();
+    const supervisor = await startOrAttachSupervisor(paths);
+    const roomDir = path.join(paths.baseDir, 'rooms', 'room-invalid-repo');
+    fs.mkdirSync(roomDir, { recursive: true });
+    fs.writeFileSync(path.join(roomDir, 'manifest.json'), JSON.stringify({
+      schemaVersion: 1,
+      roomId: 'room-invalid-repo',
+      taskId: 'TASK-A',
+      leaseEpoch: 1,
+      repo: { commonDir: '/tmp/repository', identity: 'invalid' },
+    }));
+
+    const result = await callSupervisorIpc(
+      supervisor.socketPath,
+      fs.readFileSync(supervisor.tokenPath, 'utf8').trim(),
+      'room.list',
+      { limit: 10 },
+    ) as { rows: Array<Record<string, unknown>> };
+
+    expect(result.rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ roomId: 'room-invalid-repo', diagnostic: 'manifest_invalid' }),
+    ]));
+    await supervisor.close();
+  });
   it('bounds oversized rows and classifies unreadable event logs', () => {
     const paths = setup();
     createRoom(paths.baseDir, 'room-readable', 'TASK-A');

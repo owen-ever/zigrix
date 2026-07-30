@@ -40,6 +40,10 @@ export type RoomManifest = {
 const ROOM_LOCK_WAIT_MS = 5_000;
 const ROOM_LOCK_POLL_MS = 5;
 const ROOM_LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4));
+export const ROOM_MANIFEST_DEFAULT_MAXIMUM_BYTES = 512 * 1024;
+export const ROOM_MANIFEST_MAXIMUM_WRITE_BYTES = ROOM_MANIFEST_DEFAULT_MAXIMUM_BYTES;
+/** Pass this explicitly only to a trusted caller that must read an unbounded manifest. */
+export const ROOM_MANIFEST_UNBOUNDED_MAXIMUM_BYTES = Number.MAX_SAFE_INTEGER;
 
 export class StaleLeaseEpochError extends Error {
   constructor(roomId: string, attempted: number, current: number) {
@@ -47,6 +51,13 @@ export class StaleLeaseEpochError extends Error {
     this.name = 'StaleLeaseEpochError';
   }
 }
+export class RoomManifestValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RoomManifestValidationError';
+  }
+}
+
 
 export function assertRoomId(roomId: string): void {
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(roomId) || roomId === '.' || roomId === '..') {
@@ -87,13 +98,13 @@ function ensureRoomDirectory(baseDir: string, roomId: string) {
 }
 
 function validateManifest(value: unknown, roomId: string): RoomManifest {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`Invalid room manifest: ${roomId}`);
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new RoomManifestValidationError(`Invalid room manifest: ${roomId}`);
   const manifest = value as Partial<RoomManifest>;
   const leaseEpoch = manifest.leaseEpoch;
   if (Object.keys(manifest).some((key) => !['schemaVersion', 'roomId', 'taskId', 'leaseEpoch', 'child', 'repo', 'base', 'worktree'].includes(key)) ||
       manifest.schemaVersion !== 1 || manifest.roomId !== roomId || typeof manifest.taskId !== 'string' || manifest.taskId.length === 0 ||
       !Number.isSafeInteger(leaseEpoch) || leaseEpoch === undefined || leaseEpoch < 1) {
-    throw new Error(`Invalid room manifest: ${roomId}`);
+    throw new RoomManifestValidationError(`Invalid room manifest: ${roomId}`);
   }
   const record = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
   const nonEmpty = (value: unknown): value is string => typeof value === 'string' && value.length > 0;
@@ -101,23 +112,23 @@ function validateManifest(value: unknown, roomId: string): RoomManifest {
       Object.keys(manifest.repo).some((key) => !['commonDir', 'identity', 'originUrl'].includes(key)) ||
       !nonEmpty(manifest.repo.commonDir) || !/^[a-f0-9]{64}$/i.test(manifest.repo.identity) ||
       (manifest.repo.originUrl !== undefined && !nonEmpty(manifest.repo.originUrl)))) {
-    throw new Error(`Invalid room repository: ${roomId}`);
+    throw new RoomManifestValidationError(`Invalid room repository: ${roomId}`);
   }
   if (manifest.base !== undefined && (!record(manifest.base) ||
       Object.keys(manifest.base).some((key) => !['sha', 'ref'].includes(key)) ||
       !/^[a-f0-9]{40,64}$/i.test(manifest.base.sha) ||
       (manifest.base.ref !== undefined && !nonEmpty(manifest.base.ref)))) {
-    throw new Error(`Invalid room base: ${roomId}`);
+    throw new RoomManifestValidationError(`Invalid room base: ${roomId}`);
   }
   if (manifest.worktree !== undefined) {
-    if (!record(manifest.worktree)) throw new Error(`Invalid room worktree: ${roomId}`);
+    if (!record(manifest.worktree)) throw new RoomManifestValidationError(`Invalid room worktree: ${roomId}`);
     const worktree: Record<string, unknown> = manifest.worktree;
     const keys = Object.keys(worktree);
     const legacy = keys.length === 1 && keys[0] === 'path' && nonEmpty(worktree.path);
     const current = keys.length === 3 && keys.every((key) => ['path', 'branch', 'createdAt'].includes(key)) &&
       nonEmpty(worktree.path) && nonEmpty(worktree.branch) &&
       typeof worktree.createdAt === 'string' && nonEmpty(worktree.createdAt) && !Number.isNaN(Date.parse(worktree.createdAt));
-    if (!legacy && !current) throw new Error(`Invalid room worktree: ${roomId}`);
+    if (!legacy && !current) throw new RoomManifestValidationError(`Invalid room worktree: ${roomId}`);
   }
   if (manifest.child !== undefined) {
     if (!manifest.child || typeof manifest.child !== 'object' || Array.isArray(manifest.child) ||
@@ -125,13 +136,13 @@ function validateManifest(value: unknown, roomId: string): RoomManifest {
         !Number.isSafeInteger(manifest.child.pid) || manifest.child.pid < 1 ||
         (manifest.child.bootId !== undefined && (typeof manifest.child.bootId !== 'string' || manifest.child.bootId.length === 0)) ||
         (manifest.child.pidStartTime !== undefined && (typeof manifest.child.pidStartTime !== 'string' || manifest.child.pidStartTime.length === 0))) {
-      throw new Error(`Invalid room child identity: ${roomId}`);
+      throw new RoomManifestValidationError(`Invalid room child identity: ${roomId}`);
     }
   }
   return structuredClone(manifest as RoomManifest);
 }
 
-export function readRoomManifest(baseDir: string, roomId: string, maximumBytes = Number.MAX_SAFE_INTEGER): RoomManifest | undefined {
+export function readRoomManifest(baseDir: string, roomId: string, maximumBytes = ROOM_MANIFEST_DEFAULT_MAXIMUM_BYTES): RoomManifest | undefined {
   const { rooms, room, manifest } = roomPaths(baseDir, roomId);
   if (fs.existsSync(rooms)) assertDirectory(rooms);
   if (fs.existsSync(room)) assertDirectory(room);
@@ -201,9 +212,13 @@ export function writeRoomManifestWhileLocked(baseDir: string, input: RoomManifes
   const resolved = ensureRoomDirectory(baseDir, manifest.roomId);
   const temporary = `${resolved.manifest}.${process.pid}.${Date.now()}.tmp`;
   try {
+    const serialized = `${JSON.stringify(manifest)}\n`;
+    if (Buffer.byteLength(serialized, 'utf8') > ROOM_MANIFEST_MAXIMUM_WRITE_BYTES) {
+      throw new Error(`Room manifest exceeds write limit: ${manifest.roomId}`);
+    }
     const fd = fs.openSync(temporary, 'wx', 0o600);
     try {
-      fs.writeFileSync(fd, `${JSON.stringify(manifest)}\n`);
+      fs.writeFileSync(fd, serialized);
       fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);

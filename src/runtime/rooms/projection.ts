@@ -1,5 +1,5 @@
 import { readRoomEvents, ROOM_EVENT_DEFAULT_MAXIMUM_BYTES, type RoomEvent, type RoomEventPhase } from '../../state/room-events.js';
-import { readRoomManifest } from './manifest.js';
+import { ROOM_MANIFEST_DEFAULT_MAXIMUM_BYTES, readRoomManifest } from './manifest.js';
 import { readSteerJournal, STEER_JOURNAL_DEFAULT_MAXIMUM_BYTES } from '../steer/journal.js';
 import { projectSteerJournal, type SteerProjection } from '../steer/projection.js';
 
@@ -47,7 +47,7 @@ function projectBlocked(events: RoomEvent[]): RoomBlockedProjection | null {
 
 /** Reconstruct a dashboard-safe room view from durable room records only. */
 export function projectRoom(baseDir: string, roomId: string): RoomProjection | undefined {
-  const manifest = readRoomManifest(baseDir, roomId);
+  const manifest = readRoomManifest(baseDir, roomId, ROOM_MANIFEST_DEFAULT_MAXIMUM_BYTES);
   if (!manifest) return undefined;
   const events = readRoomEvents(baseDir, roomId, ROOM_EVENT_DEFAULT_MAXIMUM_BYTES);
   return {

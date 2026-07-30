@@ -173,7 +173,9 @@ function validatePayload(phase: RoomEventPhase, payload: unknown): Record<string
 }
 
 function validateTimestamp(timestamp: unknown): string {
-  if (!isNonEmptyString(timestamp) || !Number.isFinite(Date.parse(timestamp))) throw new Error('Invalid room event timestamp');
+  if (!isNonEmptyString(timestamp)) throw new Error('Invalid room event timestamp');
+  const parsed = new Date(timestamp);
+  if (Number.isNaN(parsed.getTime()) || parsed.toISOString() !== timestamp) throw new Error('Invalid room event timestamp');
   return timestamp;
 }
 
@@ -202,7 +204,9 @@ function assertTransition(
 }
 
 function validateRoomEvent(value: unknown, roomId: string, expectedSeq: number, expectedTaskId?: string): RoomEvent {
-  if (!isRecord(value) || value.roomSchemaVersion !== 1 || value.recordType !== 'operational' || value.operationalVersion !== 1 ||
+  const envelopeKeys = ['roomSchemaVersion', 'operationalVersion', 'recordType', 'roomId', 'taskId', 'seq', 'leaseEpoch', 'event', 'ts', 'payload'];
+  if (!isRecord(value) || Object.keys(value).length !== envelopeKeys.length || Object.keys(value).some((key) => !envelopeKeys.includes(key)) ||
+      value.roomSchemaVersion !== 1 || value.recordType !== 'operational' || value.operationalVersion !== 1 ||
       value.roomId !== roomId || !isNonEmptyString(value.taskId) || value.seq !== expectedSeq ||
       !Number.isSafeInteger(value.leaseEpoch) || Number(value.leaseEpoch) < 1 ||
       !(ROOM_EVENT_PHASES as readonly string[]).includes(String(value.event)) || !isNonEmptyString(value.ts)) {
@@ -284,10 +288,15 @@ function parseRoomEvents(
 }
 
 function appendRow(eventsFile: string, row: Record<string, unknown>): void {
+  const serialized = `${JSON.stringify(row)}\n`;
   const fd = fs.openSync(eventsFile, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
   try {
-    if (!fs.fstatSync(fd).isFile()) throw new Error('Unsafe room event file');
-    fs.writeFileSync(fd, `${JSON.stringify(row)}\n`);
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw new Error('Unsafe room event file');
+    if (stat.size + Buffer.byteLength(serialized, 'utf8') > ROOM_EVENT_DEFAULT_MAXIMUM_BYTES) {
+      throw new RoomEventReadLimitError(ROOM_EVENT_DEFAULT_MAXIMUM_BYTES);
+    }
+    fs.writeFileSync(fd, serialized);
     fs.fsyncSync(fd);
   } finally {
     fs.closeSync(fd);

@@ -6,7 +6,7 @@ import { defaultConfig } from '../src/config/defaults.js';
 import { zigrixConfigSchema } from '../src/config/schema.js';
 import { callSupervisorIpc } from '../src/runtime/ipc/client.js';
 import { projectRoom } from '../src/runtime/rooms/projection.js';
-import { writeRoomManifest } from '../src/runtime/rooms/manifest.js';
+import { ROOM_MANIFEST_DEFAULT_MAXIMUM_BYTES, writeRoomManifest } from '../src/runtime/rooms/manifest.js';
 import { createRoomSessionRegistry } from '../src/runtime/rooms/registry.js';
 import { startOrAttachSupervisor } from '../src/runtime/supervisor.js';
 import { readSteerJournal, STEER_JOURNAL_DEFAULT_MAXIMUM_BYTES, SteerJournalReadLimitError } from '../src/runtime/steer/journal.js';
@@ -88,6 +88,32 @@ describe('native gateway supervisor room IPC', () => {
     await expect(callSupervisorIpc(supervisor.socketPath, fs.readFileSync(supervisor.tokenPath, 'utf8').trim(), 'room.list', { taskId: 'missing' })).resolves.toMatchObject({ rows: [], truncated: false });
     await expect(supervisor.steerRoom({ roomId: 'room-a', taskId: 'TASK-ROOM', leaseEpoch: 1, action: 'interrupt', recipient: 'claude:absent', idempotencyKey: 'no-provider', payload: {}, actor: 'runner' })).rejects.toMatchObject({ code: 'capability_unsupported' });
     await supervisor.close();
+  });
+  it('rejects oversized manifests on the room projection authority path before reading them', async () => {
+    const paths = setup();
+    const supervisor = await startOrAttachSupervisor(paths);
+    createRoom(paths.baseDir, 'room-a');
+    fs.truncateSync(path.join(paths.baseDir, 'rooms', 'room-a', 'manifest.json'), ROOM_MANIFEST_DEFAULT_MAXIMUM_BYTES + 1);
+
+    expect(() => projectRoom(paths.baseDir, 'room-a')).toThrow(/Room manifest exceeds read limit/);
+    await expect(callSupervisorIpc(supervisor.socketPath, fs.readFileSync(supervisor.tokenPath, 'utf8').trim(), 'room.project', { roomId: 'room-a' }))
+      .rejects.toMatchObject({ code: 'internal', message: expect.stringMatching(/Room manifest exceeds read limit/) });
+    await supervisor.close();
+  });
+  it('rejects manifests that exceed the bounded write size', () => {
+    const paths = setup();
+
+    expect(() => writeRoomManifest(paths.baseDir, {
+      schemaVersion: 1,
+      roomId: 'room-too-large',
+      taskId: 'TASK-ROOM',
+      leaseEpoch: 1,
+      worktree: {
+        path: 'x'.repeat(ROOM_MANIFEST_DEFAULT_MAXIMUM_BYTES),
+        branch: 'zigrix/room-too-large',
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+    })).toThrow(/Room manifest exceeds write limit/);
   });
   it('rejects oversized event logs on the room projection authority path', async () => {
     const paths = setup();

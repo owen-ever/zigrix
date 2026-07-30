@@ -5,7 +5,7 @@ import path from 'node:path';
 import { authenticateSupervisorIpc, callSupervisorIpc } from './ipc/client.js';
 import { startSupervisorIpcServer, type SupervisorIpcServer } from './ipc/server.js';
 import { runCodexGoldenPath, type CodexGoldenPathOptions, type CodexGoldenPathResult } from './golden-path.js';
-import { assertRoomId, readRoomManifest, writeRoomManifest, type RoomManifest } from './rooms/manifest.js';
+import { assertRoomId, ROOM_MANIFEST_DEFAULT_MAXIMUM_BYTES, readRoomManifest, RoomManifestValidationError, writeRoomManifest, type RoomManifest } from './rooms/manifest.js';
 import { acquireDirectoryLock, digestValue, readProcessIdentity, readTaskMetadata } from '../state/task-store.js';
 import { findAuditCommand } from '../state/task-audit.js';
 import { executeTaskCommand, listOperationalRequests, recoverPendingCommit, requestProviderBlock, resolveBlockRequest, resolveOrchestratorPrincipal } from '../state/task-commands.js';
@@ -34,7 +34,6 @@ const ATTACH_RETRY_ATTEMPTS = 20;
 const ATTACH_RETRY_DELAY_MS = 10;
 const SAFE_UNIX_SOCKET_PATH_BYTES = 96;
 const ROOM_SUMMARY_MAX_LOG_BYTES = 256 * 1024;
-const ROOM_SUMMARY_MAX_MANIFEST_BYTES = 512 * 1024;
 const ROOM_SUMMARY_MAX_CANDIDATES = 1_000;
 
 export class SupervisorStartupError extends Error {
@@ -259,8 +258,7 @@ function roomListDiagnostic(roomId: string, diagnostic: 'manifest_invalid' | 'ro
   };
 }
 function roomManifestDiagnostic(error: unknown): 'manifest_invalid' | 'room_read_failed' {
-  const message = error instanceof Error ? error.message : '';
-  return error instanceof SyntaxError || message.startsWith('Invalid room manifest')
+  return error instanceof SyntaxError || error instanceof RoomManifestValidationError
     ? 'manifest_invalid'
     : 'room_read_failed';
 }
@@ -421,7 +419,7 @@ function listRooms(
     let row: RoomListRow | undefined;
     let manifest: RoomManifest | undefined;
     try {
-      manifest = readRoomManifest(paths.baseDir, roomId, ROOM_SUMMARY_MAX_MANIFEST_BYTES);
+      manifest = readRoomManifest(paths.baseDir, roomId, ROOM_MANIFEST_DEFAULT_MAXIMUM_BYTES);
     } catch (error) {
       // A scoped query cannot tell whether an unreadable room belongs to the requested
       // task, so it reports incompleteness rather than silently shortening the list.

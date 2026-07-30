@@ -17,6 +17,15 @@ export type AtomicReplaceResult = { renameAttempted: true; renamed: true };
 export type CommandReservation = {
   schemaVersion: 1; commandId: string; taskId: string; operation: string; payloadDigest: string;
 };
+export const TASK_METADATA_DEFAULT_MAXIMUM_BYTES = 1_048_576;
+export const TASK_METADATA_SCAN_DEFAULT_MAXIMUM_CANDIDATES = 100;
+export class TaskMetadataReadLimitError extends Error {
+  constructor(public readonly limit: 'file_bytes' | 'candidate_count', public readonly maximum: number) {
+    super(`Task metadata ${limit === 'file_bytes' ? 'file' : 'scan'} exceeds bounded read limit`);
+    this.name = 'TaskMetadataReadLimitError';
+  }
+}
+
 
 // Canonical keys use ECMAScript UTF-16 code-unit order, independent of host locale and ICU data.
 function compareCanonicalKeys(left: string, right: string): number {
@@ -1018,15 +1027,28 @@ function assertRegularSnapshotFile(file: string): void {
   if (!stat.isFile() || stat.isSymbolicLink()) throw new TaskContractError('metadata_invalid', `Snapshot is not a regular owned file: ${file}`);
 }
 
-export function readTaskMetadata(paths: ZigrixPaths, taskId: string): TaskMetadataV2 | null {
+export function readTaskMetadata(
+  paths: ZigrixPaths,
+  taskId: string,
+  options: { maximumBytes?: number | null } = {},
+): TaskMetadataV2 | null {
   const canonical = canonicalTaskId(taskId);
   const file = taskStorePaths(paths, canonical).metadata;
   if (!fs.existsSync(file)) return null;
   assertRegularSnapshotFile(file);
-  const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown>;
-  if (raw.schemaVersion === 2) return parseV2(paths, raw, canonical);
-  if (raw.schemaVersion === undefined || raw.schemaVersion === 1) return null;
-  throw new TaskContractError('metadata_invalid', 'Unsupported metadata schema');
+  const maximumBytes = options.maximumBytes === undefined ? TASK_METADATA_DEFAULT_MAXIMUM_BYTES : options.maximumBytes;
+  const fd = fs.openSync(file, 'r');
+  try {
+    if (maximumBytes !== null && fs.fstatSync(fd).size > maximumBytes) {
+      throw new TaskMetadataReadLimitError('file_bytes', maximumBytes);
+    }
+    const raw = JSON.parse(fs.readFileSync(fd, 'utf8')) as Record<string, unknown>;
+    if (raw.schemaVersion === 2) return parseV2(paths, raw, canonical);
+    if (raw.schemaVersion === undefined || raw.schemaVersion === 1) return null;
+    throw new TaskContractError('metadata_invalid', 'Unsupported metadata schema');
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 export function readTaskMetadataBytes(paths: ZigrixPaths, taskId: string): Buffer | null {
@@ -1163,14 +1185,42 @@ export function normalizeLegacyObject(raw: Record<string, unknown>, taskId: stri
   return { snapshot, legacyBaseDigest: crypto.createHash('sha256').update(canonicalJson(raw)).digest('hex') };
 }
 
-export function scanV2Metadata(paths: ZigrixPaths): TaskMetadataV2[] {
+export function scanV2Metadata(
+  paths: ZigrixPaths,
+  options: { maximumBytes?: number | null; maximumCandidates?: number | null } = {},
+): TaskMetadataV2[] {
   const root = path.resolve(paths.tasksDir);
   if (!fs.existsSync(root)) return [];
   if (fs.lstatSync(root).isSymbolicLink()) throw new TaskContractError('metadata_invalid', 'tasksDir must not be a symbolic link');
-  return fs.readdirSync(root).filter((name) => name.endsWith('.meta.json')).sort().flatMap((name) => {
+  const maximumCandidates = options.maximumCandidates === undefined ? TASK_METADATA_SCAN_DEFAULT_MAXIMUM_CANDIDATES : options.maximumCandidates;
+  const names: string[] = [];
+  const directory = fs.opendirSync(root);
+  try {
+    for (let entry = directory.readSync(); entry !== null; entry = directory.readSync()) {
+      if (!entry.name.endsWith('.meta.json')) continue;
+      names.push(entry.name);
+      if (maximumCandidates !== null && names.length > maximumCandidates) {
+        throw new TaskMetadataReadLimitError('candidate_count', maximumCandidates);
+      }
+    }
+  } finally {
+    directory.closeSync();
+  }
+  names.sort();
+  const maximumBytes = options.maximumBytes === undefined ? TASK_METADATA_DEFAULT_MAXIMUM_BYTES : options.maximumBytes;
+  return names.flatMap((name) => {
     const taskId = canonicalTaskId(name.slice(0, -'.meta.json'.length));
-    assertRegularSnapshotFile(path.join(root, name));
-    const raw = JSON.parse(fs.readFileSync(path.join(root, name), 'utf8')) as Record<string, unknown>;
-    return raw.schemaVersion === 2 ? [parseV2(paths, raw, taskId)] : [];
+    const file = path.join(root, name);
+    assertRegularSnapshotFile(file);
+    const fd = fs.openSync(file, 'r');
+    try {
+      if (maximumBytes !== null && fs.fstatSync(fd).size > maximumBytes) {
+        throw new TaskMetadataReadLimitError('file_bytes', maximumBytes);
+      }
+      const raw = JSON.parse(fs.readFileSync(fd, 'utf8')) as Record<string, unknown>;
+      return raw.schemaVersion === 2 ? [parseV2(paths, raw, taskId)] : [];
+    } finally {
+      fs.closeSync(fd);
+    }
   });
 }

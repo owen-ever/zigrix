@@ -49,7 +49,7 @@ describe('runtime steer journal', () => {
     // A genuine sparse array (hole at index 0), built without a sparse literal.
     const sparse: unknown[] = [];
     sparse.length = 1;
-    for (const payload of [undefined, sparse, Number.POSITIVE_INFINITY, cyclic]) {
+    for (const payload of [undefined, sparse, Number.POSITIVE_INFINITY, cyclic, { text: 'x'.repeat(32 * 1024) }]) {
       await expect(dispatchSteer(request(baseDir, provider, { idempotencyKey: `invalid-${String(payload)}`, payload }))).rejects.toThrow();
     }
     expect(writes).toBe(0);
@@ -139,4 +139,34 @@ describe('runtime steer journal', () => {
     expect(() => readSteerJournal(baseDir, 'room-a')).toThrow(/Non-monotonic steer lease epoch/);
   });
   it('projects recipient and never promotes sending', () => { const baseDir = setup(); const initial = intent('room-a', 'projection'); appendSteerJournal(baseDir, initial); appendSteerJournal(baseDir, { ...initial, actor: 'tester', phase: 'sending', at: new Date().toISOString(), attempt: 1, attemptId: 'attempt-a', startedAt: new Date().toISOString() }); const events = readSteerJournal(baseDir, 'room-a'); expect(projectSteerJournal(events)).toEqual(reconstructSteerProjection(events)); expect(projectSteerJournal(events)[0]).toMatchObject({ status: 'queued', in_flight: true, recipient: 'codex:primary' }); });
+  it('reserves capacity for a steer intent and its sending transition', async () => {
+    const baseDir = setup();
+    const payload = { text: 'x'.repeat(32 * 1024 - 64) };
+    const largeIntent = (key: string) => {
+      const recipient = 'codex:primary';
+      const kind = 'input' as const;
+      return {
+        roomId: 'room-a', steerId: steerIdFor('room-a', key), leaseEpoch: 1, recipient, actor: 'tester',
+        phase: 'intent_durable' as const, at: new Date().toISOString(), idempotencyKey: key,
+        digest: digestSteerIntent({ recipient, kind, payload }), kind, payload,
+      };
+    };
+
+    for (let index = 0; index < 5; index++) appendSteerJournal(baseDir, largeIntent(`filler-${index}`));
+    const journal = steerJournalPath(baseDir, 'room-a');
+    const before = fs.readFileSync(journal);
+    expect(readSteerJournal(baseDir, 'room-a')).toHaveLength(5);
+
+    expect(() => appendSteerJournal(baseDir, largeIntent('over-capacity'))).toThrow(/read limit/i);
+    expect(fs.readFileSync(journal)).toEqual(before);
+    expect(readSteerJournal(baseDir, 'room-a')).toHaveLength(5);
+
+    let writes = 0;
+    await expect(dispatchSteer(request(baseDir, async () => {
+      writes++;
+      return { acknowledged: true } as const;
+    }, { idempotencyKey: 'transition-over-capacity', payload }))).rejects.toThrow(/read limit/i);
+    expect(writes).toBe(0);
+    expect(fs.readFileSync(journal)).toEqual(before);
+  });
 });
