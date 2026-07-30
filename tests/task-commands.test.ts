@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { defaultConfig } from '../src/config/defaults.js';
 import { zigrixConfigSchema } from '../src/config/schema.js';
-import { acquireAuditLock, readAudit } from '../src/state/task-audit.js';
+import { acquireAuditLock, readAudit, rebuildTaskIndex } from '../src/state/task-audit.js';
 import { encodeEvidence, evidencePaths, finalizeEvidence, stageEvidence } from '../src/state/task-evidence-store.js';
 import { appendEvent, readEventLog } from '../src/state/events.js';
 import {
@@ -1172,7 +1172,7 @@ describe('task command authority and recovery', () => {
     fs.writeFileSync(metadataPath, `${JSON.stringify(tampered, null, 2)}\n`);
     expect(() => readTaskMetadata(paths, created.taskId)).toThrow(/requiredAgents/);
   });
-  it('allows the 101st task index rebuild and recovery without inheriting doctor scan limits', () => {
+  it('allows task 101 to recover while rejecting an oversized index candidate before allocation', () => {
     const paths = makePaths();
     // Two real commands bracket the budget; the remaining snapshots are cloned directly.
     // The contract under test is that the authoritative rebuild is not bounded by doctor's
@@ -1199,6 +1199,17 @@ describe('task command authority and recovery', () => {
     const recovered = recoverPendingCommit(paths, readTaskMetadata(paths, last.taskId)!);
     expect(recovered.ok).toBe(true);
     if (recovered.ok) expect(recovered.snapshot.pendingCommit).toBeUndefined();
+
+    const oversizedCandidate = path.join(paths.tasksDir, '0-oversized.meta.json');
+    fs.writeFileSync(oversizedCandidate, '');
+    fs.truncateSync(oversizedCandidate, TASK_METADATA_DEFAULT_MAXIMUM_BYTES + 1);
+    const readSpy = vi.spyOn(fs, 'readFileSync');
+    try {
+      expect(() => rebuildTaskIndex(paths)).toThrow(TaskMetadataReadLimitError);
+      expect(readSpy).not.toHaveBeenCalled();
+    } finally {
+      readSpy.mockRestore();
+    }
   });
   it('refuses oversized metadata before replacing the readable durable snapshot', () => {
     const paths = makePaths();

@@ -4,7 +4,13 @@ import path from 'node:path';
 
 import type { ZigrixPaths } from './paths.js';
 import { TaskContractError, type TaskAuditEvent, type TaskMetadataV2 } from './task-model.js';
-import { acquireDirectoryLock, scanV2Metadata, validateTaskAuditEvent, type LockHandle } from './task-store.js';
+import {
+  acquireDirectoryLock,
+  scanV2Metadata,
+  TASK_METADATA_DEFAULT_MAXIMUM_BYTES,
+  validateTaskAuditEvent,
+  type LockHandle,
+} from './task-store.js';
 
 export type TaskIndexScanPolicy = { maximumBytes?: number | null; maximumCandidates?: number | null };
 export type AuditDiagnostic = { kind: 'torn_tail_quarantined'; source: string; quarantine: string; byteLength: number };
@@ -88,7 +94,7 @@ export function buildFreshTaskIndex(paths: ZigrixPaths, scanPolicy: TaskIndexSca
 }
 
 export function rebuildTaskIndex(paths: ZigrixPaths): TaskIndex {
-  const index = buildFreshTaskIndex(paths, { maximumBytes: null, maximumCandidates: null }); fs.mkdirSync(path.dirname(paths.indexFile), { recursive: true });
+  const index = buildFreshTaskIndex(paths, { maximumBytes: TASK_METADATA_DEFAULT_MAXIMUM_BYTES, maximumCandidates: null }); fs.mkdirSync(path.dirname(paths.indexFile), { recursive: true });
   const temp = `${paths.indexFile}.${process.pid}.${crypto.randomUUID()}.tmp`; const fd = fs.openSync(temp, 'wx', 0o600);
   try { fs.writeFileSync(fd, `${JSON.stringify(index, null, 2)}\n`); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
   fs.renameSync(temp, paths.indexFile); fsyncDirectory(path.dirname(paths.indexFile)); return index;

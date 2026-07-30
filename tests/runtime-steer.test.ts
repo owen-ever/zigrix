@@ -183,4 +183,31 @@ describe('runtime steer journal', () => {
     expect(terminal).toMatchObject({ phase: 'rejected', reason: 'x'.repeat(32 * 1024) });
     expect(readSteerJournal(admitted, 'room-a').map((row) => row.phase)).toEqual(['intent_durable', 'sending', 'rejected']);
   });
+  it('reserves terminal capacity for every concurrently pending provider write', async () => {
+    const baseDir = setup();
+    const payload = { text: 'x'.repeat(24 * 1024) };
+    const reason = 'x'.repeat(32 * 1024);
+    const settle: Array<() => void> = [];
+    let writes = 0;
+    const provider = async () => {
+      writes++;
+      return new Promise<{ acknowledged: false; reason: string }>((resolve) => {
+        settle.push(() => resolve({ acknowledged: false, reason }));
+      });
+    };
+
+    const first = dispatchSteer(request(baseDir, provider, { idempotencyKey: 'pending-1', payload }));
+    const second = dispatchSteer(request(baseDir, provider, { idempotencyKey: 'pending-2', payload }));
+    await expect(dispatchSteer(request(baseDir, provider, { idempotencyKey: 'pending-3', payload }))).rejects.toThrow(/read limit/i);
+    expect(writes).toBe(2);
+
+    settle.shift()!();
+    settle.shift()!();
+    await expect(first).resolves.toMatchObject({ phase: 'rejected', reason });
+    await expect(second).resolves.toMatchObject({ phase: 'rejected', reason });
+    expect(readSteerJournal(baseDir, 'room-a').map((row) => [row.idempotencyKey, row.phase])).toEqual([
+      ['pending-1', 'intent_durable'], ['pending-1', 'sending'], ['pending-2', 'intent_durable'], ['pending-2', 'sending'],
+      ['pending-1', 'rejected'], ['pending-2', 'rejected'],
+    ]);
+  });
 });

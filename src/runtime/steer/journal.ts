@@ -240,8 +240,16 @@ function reservationBytes(event: SteerJournalEvent, phase: 'sending' | 'rejected
   };
   return Buffer.byteLength(`${JSON.stringify(row)}\n`, 'utf8');
 }
-
-
+function outstandingReservationBytes(events: SteerJournalEvent[]): number {
+  const latest = new Map<string, SteerJournalEvent>();
+  for (const event of events) latest.set(event.steerId, event);
+  let reservation = 0;
+  for (const event of latest.values()) {
+    if (event.phase === 'intent_durable') reservation += reservationBytes(event, 'sending') + reservationBytes(event, 'rejected');
+    else if (event.phase === 'sending') reservation += reservationBytes(event, 'rejected');
+  }
+  return reservation;
+}
 /** Caller must own the room lock. Each append is durable before returning. */
 export function appendSteerJournalWhileLocked(baseDir: string, event: Omit<SteerJournalEvent, 'schemaVersion' | 'seq'>): SteerJournalEvent {
   const manifest = readRoomManifest(baseDir, event.roomId);
@@ -251,9 +259,7 @@ export function appendSteerJournalWhileLocked(baseDir: string, event: Omit<Steer
   validateJournal([...events, appended], event.roomId);
   const filename = ensureJournalDirectories(baseDir, event.roomId);
   const serialized = `${JSON.stringify(appended)}\n`;
-  const reservation = appended.phase === 'intent_durable'
-    ? reservationBytes(appended, 'sending') + reservationBytes(appended, 'rejected')
-    : appended.phase === 'sending' ? reservationBytes(appended, 'rejected') : 0;
+  const reservation = outstandingReservationBytes([...events, appended]);
   const fd = fs.openSync(filename, fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
   try {
     const stat = fs.fstatSync(fd);
