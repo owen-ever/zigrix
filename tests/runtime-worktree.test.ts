@@ -106,9 +106,17 @@ describe('room worktrees', () => {
       schemaVersion: 1, roomId: 'room-a', taskId: 'TASK-3', leaseEpoch: 1,
       repo: details, base: { sha: git(repo, ['rev-parse', 'HEAD']), ref: 'HEAD' },
       worktree: { path: '/tmp/room-a', branch: 'zigrix/TASK-3/room-a', createdAt: new Date().toISOString() },
-      providerSessions: [{ provider: 'codex', sessionId: 'session-a' }],
     });
     expect(readRoomManifest(baseDir, 'legacy')).toMatchObject({ taskId: 'TASK-3' });
-    expect(readRoomManifest(baseDir, 'room-a')).toMatchObject({ repo: details, providerSessions: [{ provider: 'codex', sessionId: 'session-a' }] });
+    expect(readRoomManifest(baseDir, 'room-a')).toMatchObject({ repo: details });
+  });
+
+  it('propagates non-absence failures while resolving an existing room branch', () => {
+    const repo = repository();
+    const base = git(repo, ['rev-parse', 'HEAD']);
+    git(repo, ['pack-refs', '--all']);
+    fs.writeFileSync(path.join(repo, '.git', 'refs', 'heads', 'master'), `${base}\n`);
+    fs.chmodSync(path.join(repo, '.git', 'packed-refs'), 0o000);
+    expect(() => createRoomWorktree({ repoPath: repo, taskId: 'TASK-5', roomId: 'room-a', baseRef: base })).toThrow(/packed-refs/);
   });
 });

@@ -87,9 +87,6 @@ function printValue(value: unknown, json = false): void {
   console.log(value);
 }
 
-function requireConfigPath(configPath: string): string {
-  return configPath;
-}
 
 function persistAndPrintMutation(params: {
   configPath: string;
@@ -99,10 +96,9 @@ function persistAndPrintMutation(params: {
   action: string;
   agentId: string;
 }): void {
-  const targetPath = requireConfigPath(params.configPath);
-  writeConfigFile(targetPath, params.nextConfig);
+  writeConfigFile(params.configPath, params.nextConfig);
   printValue(
-    { ok: true, action: params.action, agentId: params.agentId, configPath: targetPath },
+    { ok: true, action: params.action, agentId: params.agentId, configPath: params.configPath },
     params.json,
   );
 }
@@ -115,10 +111,9 @@ function persistConfigMutation(params: {
   action: string;
   path?: string;
 }): void {
-  const targetPath = requireConfigPath(params.configPath);
-  writeConfigFile(targetPath, params.nextConfig);
+  writeConfigFile(params.configPath, params.nextConfig);
   printValue(
-    { ok: true, action: params.action, path: params.path ?? null, configPath: targetPath },
+    { ok: true, action: params.action, path: params.path ?? null, configPath: params.configPath },
     params.json,
   );
 }

@@ -1,7 +1,41 @@
-import crypto from 'node:crypto';
-import net from 'node:net';
+import {
+  authenticateSupervisorIpc,
+  callSupervisorIpc,
+  SUPERVISOR_IPC_TIMEOUT_MS,
+} from '../../../src/runtime/ipc/client.js';
+import {
+  SUPERVISOR_IPC_ERROR_CODES,
+  SUPERVISOR_IPC_MAX_FRAME_BYTES,
+  SupervisorIpcError,
+} from '../../../src/runtime/ipc/protocol.js';
 
 import type { RoomProjectionData } from '@/types/dashboard';
+
+/**
+ * Wire failures reuse the canonical protocol codes. `supervisor_unavailable` is a
+ * client-side reachability/configuration condition the wire union deliberately does
+ * not model, so it lives only here.
+ */
+export type SupervisorClientCode = (typeof SUPERVISOR_IPC_ERROR_CODES)[number] | 'supervisor_unavailable';
+
+export class SupervisorClientError extends Error {
+  constructor(readonly code: SupervisorClientCode, message: string) {
+    super(message);
+    this.name = 'SupervisorClientError';
+  }
+}
+
+/** Preserves the canonical wire code when surfacing a supervisor IPC failure. */
+function asClientError(error: unknown): SupervisorClientError {
+  if (error instanceof SupervisorClientError) return error;
+  if (error instanceof SupervisorIpcError) return new SupervisorClientError(error.code, error.message);
+  const raw = error instanceof Error && 'code' in error ? String((error as { code?: unknown }).code) : '';
+  if (raw === 'ENOENT' || raw === 'ECONNREFUSED') {
+    return new SupervisorClientError('supervisor_unavailable', 'Native supervisor is not reachable');
+  }
+  return new SupervisorClientError('internal', error instanceof Error ? error.message : String(error));
+}
+export { SUPERVISOR_IPC_ERROR_CODES as DASHBOARD_SUPERVISOR_IPC_ERROR_CODES, SUPERVISOR_IPC_MAX_FRAME_BYTES as DASHBOARD_SUPERVISOR_IPC_MAX_FRAME_BYTES };
 
 /** Closed native `room.steer` request union mirroring the supervisor's `parseRoomSteer`. */
 export type NativeRoomSteerRequest =
@@ -28,29 +62,13 @@ export type NativeRoomListRow = {
 
 export type NativeRoomListResult = { generatedAt: string; rows: NativeRoomListRow[]; truncated: boolean };
 
-const IPC_TIMEOUT_MS = 5_000;
-const MAX_FRAME_BYTES = 1024 * 1024;
-const IPC_ERROR_CODES = new Set([
-  'unauthorized', 'invalid_request', 'not_found', 'capability_unsupported', 'internal', 'timeout', 'protocol',
-]);
-
-type IpcResponse =
-  | { id: string; ok: true; result: unknown }
-  | { id: string; ok: false; error: { code: string; message: string } };
-
-export class SupervisorClientError extends Error {
-  constructor(
-    public readonly code: string,
-    message: string,
-  ) {
-    super(message);
-    this.name = 'SupervisorClientError';
-  }
-}
+/** Dashboard IPC requests deliberately use the native client's canonical timeout policy. */
+export const DASHBOARD_SUPERVISOR_IPC_TIMEOUT_MS = SUPERVISOR_IPC_TIMEOUT_MS;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
+
 function isTimestamp(value: unknown): value is string {
   return typeof value === 'string' && Number.isFinite(Date.parse(value));
 }
@@ -65,6 +83,57 @@ function isPositiveSafeInteger(value: unknown): value is number {
 
 function isNonNegativeSafeInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function invalidResult(method: string): never {
+  throw new SupervisorClientError('protocol', `Native supervisor ${method} response is invalid`);
+}
+
+function parseRoomProjection(value: unknown): RoomProjectionData {
+  if (!isRecord(value) || !hasOnlyKeys(value, ['roomId', 'taskId', 'leaseEpoch', 'events', 'blocked', 'steers']) ||
+      typeof value.roomId !== 'string' || typeof value.taskId !== 'string' || !isPositiveSafeInteger(value.leaseEpoch) ||
+      !Array.isArray(value.events) || !Array.isArray(value.steers)) invalidResult('room projection');
+
+  const events = value.events.map((event) => {
+    if (!isRecord(event) || !hasOnlyKeys(event, ['roomId', 'taskId', 'seq', 'leaseEpoch', 'phase', 'timestamp']) ||
+        typeof event.roomId !== 'string' || typeof event.taskId !== 'string' || !isPositiveSafeInteger(event.seq) ||
+        !isPositiveSafeInteger(event.leaseEpoch) || typeof event.phase !== 'string' || !isTimestamp(event.timestamp)) {
+      invalidResult('room projection');
+    }
+    return event as RoomProjectionData['events'][number];
+  });
+
+  let blocked: RoomProjectionData['blocked'];
+  if (value.blocked === null) {
+    blocked = null;
+  } else if (isRecord(value.blocked) && hasOnlyKeys(value.blocked, ['reason', 'stage', 'provider']) &&
+      (value.blocked.reason === 'provider_auth' || value.blocked.reason === 'provider_quota') &&
+      typeof value.blocked.stage === 'string' && (value.blocked.provider === 'codex' || value.blocked.provider === 'claude')) {
+    blocked = value.blocked as RoomProjectionData['blocked'];
+  } else {
+    invalidResult('room projection');
+  }
+
+  const steers = value.steers.map((steer) => {
+    if (!isRecord(steer) || !hasOnlyKeys(steer, ['roomId', 'steerId', 'seq', 'status', 'transport', 'recipient', 'kind', 'in_flight', 'assumed', 'diagnostic']) ||
+        typeof steer.roomId !== 'string' || typeof steer.steerId !== 'string' || !isPositiveSafeInteger(steer.seq) ||
+        (steer.status !== 'queued' && steer.status !== 'delivered' && steer.status !== 'consumed' && steer.status !== 'diagnostic') ||
+        (steer.transport !== 'codex' && steer.transport !== 'claude') || typeof steer.recipient !== 'string' ||
+        (steer.kind !== 'input' && steer.kind !== 'interrupt') ||
+        (steer.in_flight !== undefined && steer.in_flight !== true) ||
+        (steer.assumed !== undefined && steer.assumed !== true) ||
+        (steer.diagnostic !== undefined && steer.diagnostic !== 'rejected' && steer.diagnostic !== 'delivery_unknown')) {
+      invalidResult('room projection');
+    }
+    return steer as RoomProjectionData['steers'][number];
+  });
+
+  return { roomId: value.roomId, taskId: value.taskId, leaseEpoch: value.leaseEpoch, events, blocked, steers };
+}
+
+function parseRoomSteerResult(value: unknown): NativeRoomSteerResult {
+  if (!isRecord(value) || !hasOnlyKeys(value, ['projection'])) invalidResult('room.steer');
+  return { projection: parseRoomProjection(value.projection) };
 }
 
 function parseRoomListRow(value: unknown): NativeRoomListRow | null {
@@ -126,133 +195,31 @@ function supervisorCredentials(): { socketPath: string; token: string } {
   return { socketPath, token };
 }
 
-function parseResponse(raw: string, expectedId: string): IpcResponse {
-  let response: unknown;
-  try {
-    response = JSON.parse(raw);
-  } catch {
-    throw new SupervisorClientError('protocol', 'Native supervisor IPC returned invalid JSON');
-  }
-  if (!isRecord(response) || response.id !== expectedId || typeof response.ok !== 'boolean') {
-    throw new SupervisorClientError('protocol', 'Native supervisor IPC returned an invalid response');
-  }
-  if (response.ok === true) {
-    if (Object.keys(response).some((key) => !['id', 'ok', 'result'].includes(key)) || !('result' in response)) {
-      throw new SupervisorClientError('protocol', 'Native supervisor IPC returned an invalid response');
-    }
-    return response as IpcResponse;
-  }
-  if (Object.keys(response).some((key) => !['id', 'ok', 'error'].includes(key)) ||
-      !isRecord(response.error) ||
-      Object.keys(response.error).some((key) => !['code', 'message'].includes(key)) ||
-      typeof response.error.code !== 'string' ||
-      !IPC_ERROR_CODES.has(response.error.code) ||
-      typeof response.error.message !== 'string') {
-    throw new SupervisorClientError('protocol', 'Native supervisor IPC returned an invalid response');
-  }
-  return response as IpcResponse;
-}
-
-function callNativeSupervisor(
-  socketPath: string,
-  token: string,
-  method: 'hello' | 'room.project' | 'room.list' | 'room.steer',
-  params: unknown,
-): Promise<unknown> {
-  const id = crypto.randomUUID();
-  const request = `${JSON.stringify({ id, token, method, params })}\n`;
-  if (Buffer.byteLength(request, 'utf8') > MAX_FRAME_BYTES) {
-    return Promise.reject(new SupervisorClientError('protocol', 'Native supervisor IPC request exceeded the frame limit'));
-  }
-
-  return new Promise((resolve, reject) => {
-    const socket = net.createConnection(socketPath);
-    let settled = false;
-    let buffered = '';
-    const finish = (complete: () => void) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      complete();
-    };
-    const timer = setTimeout(() => finish(() => {
-      socket.destroy();
-      reject(new SupervisorClientError('timeout', 'Native supervisor IPC timed out'));
-    }), IPC_TIMEOUT_MS);
-
-    socket.setEncoding('utf8');
-    socket.once('error', () => finish(() => reject(new SupervisorClientError('supervisor_unavailable', 'Native supervisor IPC is unavailable'))));
-    socket.once('close', () => finish(() => reject(new SupervisorClientError('protocol', 'Native supervisor IPC closed before responding'))));
-    socket.on('connect', () => socket.write(request));
-    socket.on('data', (chunk: string) => {
-      buffered += chunk;
-      if (Buffer.byteLength(buffered, 'utf8') > MAX_FRAME_BYTES) {
-        finish(() => {
-          socket.destroy();
-          reject(new SupervisorClientError('protocol', 'Native supervisor IPC response exceeded the frame limit'));
-        });
-      }
-    });
-    socket.once('end', () => {
-      const newline = buffered.indexOf('\n');
-      if (newline < 0 || buffered.slice(newline + 1).trim().length > 0) {
-        finish(() => reject(new SupervisorClientError('protocol', 'Native supervisor IPC returned an invalid response')));
-        return;
-      }
-      try {
-        const response = parseResponse(buffered.slice(0, newline), id);
-        if (!response.ok) {
-          finish(() => reject(new SupervisorClientError(response.error.code, response.error.message)));
-        } else {
-          finish(() => resolve(response.result));
-        }
-      } catch (error) {
-        finish(() => reject(error));
-      }
-    });
-  });
-}
-
-async function authenticateSupervisor(socketPath: string, token: string): Promise<void> {
-  const nonce = crypto.randomBytes(32).toString('hex');
-  const result = await callNativeSupervisor(socketPath, '', 'hello', { nonce });
-  if (!isRecord(result) ||
-      Object.keys(result).some((key) => !['nonce', 'proof'].includes(key)) ||
-      result.nonce !== nonce ||
-      typeof result.proof !== 'string' ||
-      !/^[a-f0-9]{64}$/.test(result.proof)) {
-    throw new SupervisorClientError('protocol', 'Native supervisor hello proof is invalid');
-  }
-  const expected = crypto.createHmac('sha256', token).update(`zigrix-supervisor-v1\0${nonce}`).digest();
-  const actual = Buffer.from(result.proof, 'hex');
-  if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) {
-    throw new SupervisorClientError('unauthorized', 'Native supervisor hello proof mismatch');
-  }
-}
-
 async function callAuthenticatedSupervisor(method: 'room.project' | 'room.list' | 'room.steer', params: unknown): Promise<unknown> {
   const { socketPath, token } = supervisorCredentials();
-  await authenticateSupervisor(socketPath, token);
-  return callNativeSupervisor(socketPath, token, method, params);
+  try {
+    await authenticateSupervisorIpc(socketPath, token, DASHBOARD_SUPERVISOR_IPC_TIMEOUT_MS);
+    return await callSupervisorIpc(socketPath, token, method, params, DASHBOARD_SUPERVISOR_IPC_TIMEOUT_MS);
+  } catch (error) {
+    throw asClientError(error);
+  }
 }
 
 export const supervisorClient = {
-  projectRoom(input: { roomId: string }): Promise<RoomProjectionData> {
-    return callAuthenticatedSupervisor('room.project', input) as Promise<RoomProjectionData>;
+  async projectRoom(input: { roomId: string }): Promise<RoomProjectionData> {
+    return parseRoomProjection(await callAuthenticatedSupervisor('room.project', input));
   },
   async listRoomsSummary(input: { taskId?: string; limit?: number } = {}): Promise<NativeRoomListResult> {
     const result = await callAuthenticatedSupervisor('room.list', input);
     if (!isRecord(result) ||
         !hasOnlyKeys(result, ['generatedAt', 'rows', 'truncated']) ||
         !isTimestamp(result.generatedAt) || !Array.isArray(result.rows) || typeof result.truncated !== 'boolean') {
-      throw new SupervisorClientError('protocol', 'Native supervisor room.list response is invalid');
+      invalidResult('room.list');
     }
     const rows: NativeRoomListRow[] = [];
     for (const value of result.rows) {
       const row = parseRoomListRow(value);
-      if (!row) {
-        throw new SupervisorClientError('protocol', 'Native supervisor room.list response is invalid');
-      }
+      if (!row) invalidResult('room.list');
       rows.push(row);
     }
     return { generatedAt: result.generatedAt, rows, truncated: result.truncated };
@@ -260,8 +227,7 @@ export const supervisorClient = {
   async listRooms(input: { taskId: string }): Promise<NativeRoomListResult> {
     return this.listRoomsSummary(input);
   },
-
-  steerRoom(input: NativeRoomSteerRequest): Promise<NativeRoomSteerResult> {
-    return callAuthenticatedSupervisor('room.steer', input) as Promise<NativeRoomSteerResult>;
+  async steerRoom(input: NativeRoomSteerRequest): Promise<NativeRoomSteerResult> {
+    return parseRoomSteerResult(await callAuthenticatedSupervisor('room.steer', input));
   },
 };

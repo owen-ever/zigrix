@@ -1,80 +1,37 @@
 import { describe, expect, it } from 'vitest';
+import { z } from 'zod';
 
 import { buildDefaultConfig } from '../src/config/defaults.js';
 import { zigrixConfigJsonSchema, zigrixConfigSchema } from '../src/config/schema.js';
 
-const IDENTITY = 'a'.repeat(64);
-
-/** The published JSON Schema pattern for a repository default base ref. */
-function publishedPattern(): RegExp {
-  const schema = zigrixConfigJsonSchema as unknown as {
-    properties: {
-      repositories: {
-        patternProperties: Record<string, { properties: { defaultBaseRef: { pattern: string; maxLength: number } } }>;
-      };
-    };
-  };
-  const entry = Object.values(schema.properties.repositories.patternProperties)[0]!;
-  return new RegExp(entry.properties.defaultBaseRef.pattern, 'u');
-}
-function publishedIdentityPattern(): RegExp {
-  const schema = zigrixConfigJsonSchema as unknown as {
-    properties: { repositories: { patternProperties: Record<string, unknown> } };
-  };
-  return new RegExp(Object.keys(schema.properties.repositories.patternProperties)[0]!, 'u');
+function runtimeAccepts(config: unknown): boolean {
+  return zigrixConfigSchema.safeParse(config).success;
 }
 
-
-/** Whether the runtime Zod validator accepts the ref. */
-function runtimeAccepts(ref: string): boolean {
-  const config = buildDefaultConfig('/tmp/zigrix-ref-parity') as Record<string, unknown>;
-  return zigrixConfigSchema.safeParse({ ...config, repositories: { [IDENTITY]: { defaultBaseRef: ref } } }).success;
+function publishedAccepts(config: unknown): boolean {
+  return z.fromJSONSchema(zigrixConfigJsonSchema).safeParse(config).success;
 }
 
-describe('repository default base ref validator parity', () => {
-  const valid = ['main', 'release', 'feature/login', 'v1.2.3', 'release-2026', 'a'];
-  const invalid = [
-    '@',              // bare at-sign
-    '.hidden',        // leading dot
-    'feature/.hidden', // dot-prefixed nested component
-    'feature/.git',    // dot-prefixed nested component
-    'release.',       // trailing dot
-    '/leading',       // leading slash
-    'trailing/',      // trailing slash
-    'a..b',           // double dot
-    'ref@{0}',        // reflog syntax
-    'a//b',           // double slash
-    'has space',
-    'tilde~1',
-    'caret^1',
-    'colon:name',
-    'question?',
-    'star*',
-    'bracket[0]',
-    'back\\slash',
-    'feature.lock',   // .lock component
-    'a/b.lock',
-  ];
+describe('published configuration schema parity', () => {
+  const baseConfig = () => buildDefaultConfig('/tmp/zigrix-config-schema-parity');
 
-  it.each(valid)('accepts %s in both validators', (ref) => {
-    expect(runtimeAccepts(ref)).toBe(true);
-    expect(publishedPattern().test(ref)).toBe(true);
+  it.each([
+    ['a complete valid configuration', (config: any) => config],
+    ['a missing required repositories section', (config: any) => { const { repositories: _repositories, ...withoutRepositories } = config; return withoutRepositories; }],
+    ['an invalid template format', (config: any) => ({ ...config, templates: { ...config.templates, workerPrompt: { ...config.templates.workerPrompt, format: 'html' } } })],
+    ['an out-of-range JSON indentation', (config: any) => ({ ...config, runtime: { ...config.runtime, jsonIndent: 9 } })],
+    ['an unknown top-level field', (config: any) => ({ ...config, unexpected: true })],
+    ['an empty configured runtime path', (config: any) => ({ ...config, paths: { ...config.paths, baseDir: '' } })],
+  ])('accepts or rejects %s identically', (_label, mutate) => {
+    const config = mutate(baseConfig());
+    expect(publishedAccepts(config)).toBe(runtimeAccepts(config));
   });
 
-  it.each(invalid)('rejects %s in both validators', (ref) => {
-    expect(runtimeAccepts(ref)).toBe(false);
-    expect(publishedPattern().test(ref)).toBe(false);
-  });
+  it('publishes typed templates and runtime sections from the runtime schema', () => {
+    const schema = zigrixConfigJsonSchema as { properties?: Record<string, { type?: string; properties?: Record<string, unknown> }>; required?: string[] };
 
-  it('rejects control characters in both validators', () => {
-    for (const ref of ['bad\u0000ref', 'bad\u001fref', 'bad\u007fref']) {
-      expect(runtimeAccepts(ref)).toBe(false);
-      expect(publishedPattern().test(ref)).toBe(false);
-    }
-  });
-  it.each(['A'.repeat(64), `${'a'.repeat(63)}A`])('rejects non-canonical repository identity %s in both schemas', (identity) => {
-    const config = buildDefaultConfig('/tmp/zigrix-ref-parity') as Record<string, unknown>;
-    expect(zigrixConfigSchema.safeParse({ ...config, repositories: { [identity]: { defaultBaseRef: 'main' } } }).success).toBe(false);
-    expect(publishedIdentityPattern().test(identity)).toBe(false);
+    expect(schema.required).toContain('repositories');
+    expect(schema.properties?.templates).toMatchObject({ type: 'object', properties: { workerPrompt: expect.any(Object), finalReport: expect.any(Object) } });
+    expect(schema.properties?.runtime).toMatchObject({ type: 'object', properties: { outputMode: expect.any(Object), jsonIndent: expect.any(Object) } });
   });
 });

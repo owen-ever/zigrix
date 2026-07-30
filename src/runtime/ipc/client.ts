@@ -8,12 +8,14 @@ import {
   type SupervisorIpcMethod,
 } from './protocol.js';
 
+export const SUPERVISOR_IPC_TIMEOUT_MS = 2_000;
+
 export function callSupervisorIpc(
   socketPath: string,
   token: string,
   method: SupervisorIpcMethod,
   params?: unknown,
-  timeoutMs = method === 'golden.run' ? 600_000 : 2_000,
+  timeoutMs = method === 'golden.run' ? 600_000 : SUPERVISOR_IPC_TIMEOUT_MS,
 ): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection(socketPath);

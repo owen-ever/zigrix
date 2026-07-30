@@ -1,5 +1,5 @@
 import { once } from 'node:events';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
@@ -11,6 +11,7 @@ import { zigrixConfigSchema } from '../src/config/schema.js';
 import { callSupervisorIpc } from '../src/runtime/ipc/client.js';
 import { readRoomManifest, StaleLeaseEpochError, writeRoomManifest } from '../src/runtime/rooms/manifest.js';
 import { startOrAttachSupervisor } from '../src/runtime/supervisor.js';
+import { createRoomWorktree } from '../src/runtime/worktree.js';
 import { steerIdFor } from '../src/runtime/steer/journal.js';
 import { resolvePaths } from '../src/state/paths.js';
 import { acquireDirectoryLock } from '../src/state/task-store.js';
@@ -25,6 +26,21 @@ function setup() {
     baseDir, tasksDir: path.join(baseDir, 'tasks'), evidenceDir: path.join(baseDir, 'evidence'), promptsDir: path.join(baseDir, 'prompts'),
     eventsFile: path.join(baseDir, 'tasks.jsonl'), indexFile: path.join(baseDir, 'index.json'), runsDir: path.join(baseDir, 'runs'), rulesDir: path.join(baseDir, 'rules'),
   } }));
+}
+function git(cwd: string, args: string[]): string {
+  return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim();
+}
+
+function repository(baseDir: string): string {
+  const repo = path.join(baseDir, 'repo');
+  fs.mkdirSync(repo);
+  git(repo, ['init']);
+  git(repo, ['config', 'user.email', 'test@example.invalid']);
+  git(repo, ['config', 'user.name', 'Test']);
+  fs.writeFileSync(path.join(repo, 'README'), 'base\n');
+  git(repo, ['add', 'README']);
+  git(repo, ['commit', '-m', 'base']);
+  return repo;
 }
 
 describe('native gateway supervisor', () => {
@@ -99,7 +115,7 @@ describe('native gateway supervisor', () => {
     await Promise.all(candidates.map((candidate) => candidate.close()));
   });
 
-  it('adopts room leases in order and classifies stale children and existing worktrees', async () => {
+  it('adopts room leases in order and reports manifest worktree presence', async () => {
     const paths = setup();
     writeRoomManifest(paths.baseDir, {
       schemaVersion: 1,
@@ -116,9 +132,28 @@ describe('native gateway supervisor', () => {
       leaseEpoch: 2,
       child: 'orphaned',
       journal: 'no_journal',
-      worktree: 'orphan_worktree',
+      worktree: 'worktree_present',
     }]);
     expect(readRoomManifest(paths.baseDir, 'room-adopt')?.leaseEpoch).toBe(2);
+    await supervisor.close();
+  });
+  it('reports a real linked room worktree as present rather than orphaned', async () => {
+    const paths = setup();
+    const repo = repository(paths.baseDir);
+    const handoff = createRoomWorktree({ repoPath: repo, taskId: 'TASK-20260730-LINKED', roomId: 'room-linked' });
+    writeRoomManifest(paths.baseDir, {
+      schemaVersion: 1,
+      roomId: 'room-linked',
+      taskId: 'TASK-20260730-LINKED',
+      leaseEpoch: 1,
+      ...handoff,
+    });
+
+    const supervisor = await startOrAttachSupervisor(paths);
+    expect(supervisor.adoption).toEqual([expect.objectContaining({
+      roomId: 'room-linked',
+      worktree: 'worktree_present',
+    })]);
     await supervisor.close();
   });
 

@@ -116,6 +116,7 @@ describe('config path source-of-truth behavior', () => {
       statusBuckets: {
         REPORTED: [{ taskId }],
       },
+      recentEvents: [],
     }, null, 2));
     fs.writeFileSync(path.join(dataHome, 'tasks.jsonl'), JSON.stringify({
       ts: '2026-03-25T00:00:00.000Z',

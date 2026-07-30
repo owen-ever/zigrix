@@ -16,7 +16,20 @@ function bumpLease(baseDir: string, leaseEpoch: number) { writeRoomManifest(base
 function recoverSending(baseDir: string, key: string) { const initial = intent('room-a', key); appendSteerJournal(baseDir, initial); appendSteerJournal(baseDir, { ...initial, phase: 'sending', at: new Date().toISOString(), attempt: 1, attemptId: `${key}-attempt-1`, startedAt: new Date().toISOString() }); return reconcileSteerJournal(baseDir, 'room-a')[0]!; }
 
 describe('runtime steer journal', () => {
-  it('persists durable parent shape, identity, recipient and actor', async () => { const baseDir = setup(); const event = await dispatchSteer(request(baseDir, async () => ({ acknowledged: true }))); const journal = steerJournalPath(baseDir, 'room-a'); expect(fs.statSync(path.dirname(journal)).isDirectory()).toBe(true); expect(fs.statSync(path.dirname(path.dirname(journal))).isDirectory()).toBe(true); expect(readSteerJournal(baseDir, 'room-a').every((row) => row.actor === 'tester' && row.recipient === 'codex:primary' && row.leaseEpoch === 1)).toBe(true); expect(event.phase).toBe('acknowledged'); });
+  it('persists durable parent shape, identity, recipient and actor', async () => {
+    const baseDir = setup();
+    const event = await dispatchSteer(request(baseDir, async () => ({ acknowledged: true })));
+    const journal = steerJournalPath(baseDir, 'room-a');
+
+    expect(fs.statSync(path.dirname(journal)).isDirectory()).toBe(true);
+    expect(fs.statSync(path.dirname(path.dirname(journal))).isDirectory()).toBe(true);
+    expect(readSteerJournal(baseDir, 'room-a')).toEqual([
+      expect.objectContaining({ phase: 'intent_durable', actor: 'tester', recipient: 'codex:primary', leaseEpoch: 1 }),
+      expect.objectContaining({ phase: 'sending', actor: 'tester', recipient: 'codex:primary', leaseEpoch: 1 }),
+      expect.objectContaining({ phase: 'acknowledged', actor: 'tester', recipient: 'codex:primary', leaseEpoch: 1 }),
+    ]);
+    expect(event.phase).toBe('acknowledged');
+  });
   it('injects duplicates zero times and rejects digest-divergent keys', async () => { const baseDir = setup(); let writes = 0; const provider = async () => { writes++; return { acknowledged: true } as const; }; await dispatchSteer(request(baseDir, provider)); await dispatchSteer(request(baseDir, provider)); expect(writes).toBe(1); await expect(dispatchSteer(request(baseDir, provider, { payload: { text: 'different' } }))).rejects.toMatchObject({ statusCode: 409 }); });
   it('fails closed for forged first acknowledged event', () => { const baseDir = setup(); const row = { ...intent('room-a', 'forged'), phase: 'acknowledged', ackSource: 'provider_ack', seq: 1, schemaVersion: 1 }; const journal = steerJournalPath(baseDir, 'room-a'); fs.mkdirSync(path.dirname(journal), { recursive: true }); fs.writeFileSync(journal, `${JSON.stringify(row)}\n`); expect(() => readSteerJournal(baseDir, 'room-a')).toThrow(/intent_durable/); });
   it('rejects a forged operator_assumed acknowledgement on an in-flight send', () => {

@@ -5,7 +5,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { SupervisorClientError, supervisorClient } from '../dashboard/src/lib/supervisor-client.js';
+import {
+  DASHBOARD_SUPERVISOR_IPC_ERROR_CODES,
+  DASHBOARD_SUPERVISOR_IPC_MAX_FRAME_BYTES,
+  DASHBOARD_SUPERVISOR_IPC_TIMEOUT_MS,
+  SupervisorClientError,
+  supervisorClient,
+} from '../dashboard/src/lib/supervisor-client.js';
+import { SUPERVISOR_IPC_TIMEOUT_MS } from '../src/runtime/ipc/client.js';
+import { SUPERVISOR_IPC_ERROR_CODES, SUPERVISOR_IPC_MAX_FRAME_BYTES } from '../src/runtime/ipc/protocol.js';
 import { createZigrixStore } from '../dashboard/src/lib/zigrix-store.js';
 
 type Request = { id: string; token: string; method: string; params: Record<string, unknown> };
@@ -57,6 +65,17 @@ function configure(socketPath: string, token: string): void {
 function proof(token: string, nonce: unknown): string {
   return crypto.createHmac('sha256', token).update(`zigrix-supervisor-v1\0${nonce}`).digest('hex');
 }
+function validRoomProjection(): Record<string, unknown> {
+  return {
+    roomId: 'room-1',
+    taskId: 'task-1',
+    leaseEpoch: 1,
+    events: [{ roomId: 'room-1', taskId: 'task-1', seq: 1, leaseEpoch: 1, phase: 'ROOM_CREATED', timestamp: '2026-07-30T00:00:00.000Z' }],
+    blocked: null,
+    steers: [{ roomId: 'room-1', steerId: 'steer-1', seq: 1, status: 'delivered', transport: 'codex', recipient: 'codex:primary', kind: 'interrupt' }],
+  };
+}
+
 function validRoomRow(): Record<string, unknown> {
   return {
     roomId: 'room-1',
@@ -79,13 +98,13 @@ describe('dashboard supervisor client', () => {
     const token = 'a'.repeat(64);
     const server = await startServer((request) => request.method === 'hello'
       ? { id: request.id, ok: true, result: { nonce: request.params.nonce, proof: proof(token, request.params.nonce) } }
-      : { id: request.id, ok: true, result: { roomId: 'room-1' } });
+      : { id: request.id, ok: true, result: validRoomProjection() });
     configure(server.socketPath, token);
 
-    await expect(supervisorClient.projectRoom({ roomId: 'room-1', actorId: 'verified-user' })).resolves.toEqual({ roomId: 'room-1' });
+    await expect(supervisorClient.projectRoom({ roomId: 'room-1' })).resolves.toEqual(validRoomProjection());
     expect(server.requests).toHaveLength(2);
     expect(server.requests[0]).toMatchObject({ method: 'hello', token: '' });
-    expect(server.requests[1]).toMatchObject({ method: 'room.project', token, params: { roomId: 'room-1', actorId: 'verified-user' } });
+    expect(server.requests[1]).toEqual(expect.objectContaining({ method: 'room.project', token, params: { roomId: 'room-1' } }));
   });
   it('parses fully populated room list summaries and keeps the rows shape consumed by zigrix-store', async () => {
     const token = 'c'.repeat(64);
@@ -155,14 +174,22 @@ describe('dashboard supervisor client', () => {
     const token = 'b'.repeat(64);
     const server = await startServer((request) => request.method === 'hello'
       ? { id: request.id, ok: true, result: { nonce: request.params.nonce, proof: proof(token, request.params.nonce) } }
-      : { id: request.id, ok: true, result: { projection: { roomId: 'room-1' } } });
+      : { id: request.id, ok: true, result: { projection: validRoomProjection() } });
     configure(server.socketPath, token);
 
-    await expect(supervisorClient.steerRoom({
-      roomId: 'room-1', actorId: 'verified-user', leaseEpoch: 1, idempotencyKey: 'idempotency-key', action: 'interrupt', text: 'stop',
-    })).resolves.toEqual({ projection: { roomId: 'room-1' } });
+    const input = {
+      roomId: 'room-1',
+      taskId: 'task-1',
+      leaseEpoch: 1,
+      action: 'interrupt' as const,
+      recipient: 'codex:primary',
+      idempotencyKey: 'idempotency-key',
+      payload: { command: 'stop' },
+      actor: 'verified-user',
+    };
+    await expect(supervisorClient.steerRoom(input)).resolves.toEqual({ projection: validRoomProjection() });
     expect(server.requests).toHaveLength(2);
-    expect(server.requests[1]).toMatchObject({ method: 'room.steer', token });
+    expect(server.requests[1]).toEqual(expect.objectContaining({ method: 'room.steer', token, params: input }));
   });
 
 
@@ -170,7 +197,7 @@ describe('dashboard supervisor client', () => {
     const server = await startServer((request) => ({ id: request.id, ok: true, result: { nonce: request.params.nonce, proof: '0'.repeat(64) } }));
     configure(server.socketPath, 'a'.repeat(64));
 
-    await expect(supervisorClient.projectRoom({ roomId: 'room-1', actorId: 'verified-user' })).rejects.toMatchObject<Partial<SupervisorClientError>>({ code: 'unauthorized' });
+    await expect(supervisorClient.projectRoom({ roomId: 'room-1' })).rejects.toMatchObject<Partial<SupervisorClientError>>({ code: 'unauthorized' });
     expect(server.requests).toHaveLength(1);
     expect(server.requests[0].token).toBe('');
   });
@@ -183,7 +210,7 @@ describe('dashboard supervisor client', () => {
     }));
     configure(server.socketPath, 'a'.repeat(64));
 
-    await expect(supervisorClient.projectRoom({ roomId: 'room-1', actorId: 'verified-user' })).rejects.toMatchObject<Partial<SupervisorClientError>>({ code: 'unauthorized' });
+    await expect(supervisorClient.projectRoom({ roomId: 'room-1' })).rejects.toMatchObject<Partial<SupervisorClientError>>({ code: 'unauthorized' });
     expect(server.requests).toHaveLength(1);
   });
 
@@ -191,10 +218,33 @@ describe('dashboard supervisor client', () => {
     const token = 'a'.repeat(64);
     const server = await startServer((request) => ({ id: `${request.id}-wrong`, ok: true, result: {} }));
     configure(server.socketPath, token);
-    await expect(supervisorClient.projectRoom({ roomId: 'room-1', actorId: 'verified-user' })).rejects.toMatchObject<Partial<SupervisorClientError>>({ code: 'protocol' });
+    await expect(supervisorClient.projectRoom({ roomId: 'room-1' })).rejects.toMatchObject<Partial<SupervisorClientError>>({ code: 'protocol' });
 
     delete process.env.ZIGRIX_SUPERVISOR_SOCKET;
     delete process.env.ZIGRIX_SUPERVISOR_TOKEN;
-    await expect(supervisorClient.projectRoom({ roomId: 'room-1', actorId: 'verified-user' })).rejects.toMatchObject<Partial<SupervisorClientError>>({ code: 'supervisor_unavailable' });
+    await expect(supervisorClient.projectRoom({ roomId: 'room-1' })).rejects.toMatchObject<Partial<SupervisorClientError>>({ code: 'supervisor_unavailable' });
+  });
+  it('rejects malformed room projection and steer response shapes', async () => {
+    const token = 'f'.repeat(64);
+    const server = await startServer((request) => request.method === 'hello'
+      ? { id: request.id, ok: true, result: { nonce: request.params.nonce, proof: proof(token, request.params.nonce) } }
+      : { id: request.id, ok: true, result: request.method === 'room.steer' ? { projection: { roomId: 'room-1' } } : { roomId: 'room-1' } });
+    configure(server.socketPath, token);
+
+    await expect(supervisorClient.projectRoom({ roomId: 'room-1' })).rejects.toMatchObject<Partial<SupervisorClientError>>({ code: 'protocol' });
+    await expect(supervisorClient.steerRoom({
+      roomId: 'room-1', taskId: 'task-1', leaseEpoch: 1, action: 'interrupt', recipient: 'codex:primary',
+      idempotencyKey: 'idempotency-key', payload: { command: 'stop' }, actor: 'verified-user',
+    })).rejects.toMatchObject<Partial<SupervisorClientError>>({ code: 'protocol' });
+  });
+
+  it('uses the canonical IPC transport limits, error codes, and timeout', () => {
+    expect(DASHBOARD_SUPERVISOR_IPC_TIMEOUT_MS).toBe(SUPERVISOR_IPC_TIMEOUT_MS);
+    expect(DASHBOARD_SUPERVISOR_IPC_MAX_FRAME_BYTES).toBe(SUPERVISOR_IPC_MAX_FRAME_BYTES);
+    expect(DASHBOARD_SUPERVISOR_IPC_ERROR_CODES).toBe(SUPERVISOR_IPC_ERROR_CODES);
+    expect(DASHBOARD_SUPERVISOR_IPC_MAX_FRAME_BYTES).toBe(1024 * 1024);
+    expect(DASHBOARD_SUPERVISOR_IPC_ERROR_CODES).toEqual([
+      'unauthorized', 'invalid_request', 'not_found', 'capability_unsupported', 'internal', 'timeout', 'protocol',
+    ]);
   });
 });

@@ -165,37 +165,50 @@ type TaskCliInvoker = (args: string[]) => Promise<LooseRecord>;
 
 // ─── Utilities ────────────────────────────────────────────────────────────────
 
+function isEnoent(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT';
+}
+
 function safeReadText(filePath: string): string {
   try {
     return fs.readFileSync(filePath, 'utf-8');
-  } catch {
-    return '';
+  } catch (error) {
+    if (isEnoent(error)) return '';
+    throw error;
   }
 }
 
 function readJson(filePath: string, fallback: LooseRecord = {}): LooseRecord {
+  let raw: string;
   try {
-    const raw = fs.readFileSync(filePath, 'utf-8');
-    const parsed = JSON.parse(raw) as unknown;
-    return isObject(parsed) ? parsed : fallback;
-  } catch {
-    return fallback;
+    raw = fs.readFileSync(filePath, 'utf-8');
+  } catch (error) {
+    if (isEnoent(error)) return fallback;
+    throw error;
   }
+  const parsed = JSON.parse(raw) as unknown;
+  if (!isObject(parsed)) throw new Error(`Expected JSON object in ${filePath}`);
+  return parsed;
 }
 
 function readJsonl(filePath: string): ZigrixEvent[] {
   const raw = safeReadText(filePath);
-  if (!raw.trim()) return [];
+  if (!raw) return [];
+  if (!raw.endsWith('\n')) throw new Error(`Audit has torn trailing bytes: ${filePath}`);
 
   const rows: ZigrixEvent[] = [];
-  for (const line of raw.split(/\r?\n/)) {
+  const lines = raw.split(/\r?\n/);
+  for (let index = 0; index < lines.length - 1; index++) {
+    const line = lines[index];
     if (!line.trim()) continue;
+    let parsed: unknown;
     try {
-      const parsed = JSON.parse(line) as unknown;
-      if (isObject(parsed)) rows.push(normalizeEvent(parsed));
+      parsed = JSON.parse(line) as unknown;
     } catch {
-      // skip malformed
+      throw new Error(`Malformed audit row ${index + 1}: ${filePath}`);
     }
+    if (!isObject(parsed)) throw new Error(`Malformed audit row ${index + 1}: ${filePath}`);
+    rows.push(normalizeEvent(parsed));
   }
   return rows;
 }
@@ -373,26 +386,27 @@ function resolveTaskDisplayFields(
   };
 }
 
-// ─── Lightweight merge comparison ─────────────────────────────────────────────
-
-export type EventSignature = {
-  eventCount: number;
-  lastTimestamp: string | null;
-};
-
-export function getEventSignature(events: ZigrixEvent[]): EventSignature {
-  const sorted = sortByTsDesc(events);
-  return {
-    eventCount: events.length,
-    lastTimestamp: sorted[0]?.ts ?? null,
-  };
-}
-
-export function eventSignaturesEqual(a: EventSignature, b: EventSignature): boolean {
-  return a.eventCount === b.eventCount && a.lastTimestamp === b.lastTimestamp;
-}
-
 // ─── Index ───────────────────────────────────────────────────────────────────
+
+function readIndex(filePath: string): LooseRecord {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(filePath, 'utf-8');
+  } catch (error) {
+    if (isEnoent(error)) return {};
+    throw error;
+  }
+  const index = JSON.parse(raw) as unknown;
+  if (!isObject(index)) throw new Error(`Invalid task index envelope: ${filePath}`);
+  if (index.schemaVersion === 2) {
+    if (!Array.isArray(index.tasks)) throw new Error(`Invalid task index envelope: ${filePath}`);
+    return index;
+  }
+  if (!isObject(index.statusBuckets) || !isObject(index.activeTasks) || !Array.isArray(index.recentEvents)) {
+    throw new Error(`Invalid task index envelope: ${filePath}`);
+  }
+  return index;
+}
 
 function normalizeIndex(index: LooseRecord = {}): {
   updatedAt: string | null;
@@ -892,7 +906,7 @@ export function createZigrixStore(options?: {
   });
 
   function loadOverview(): ZigrixOverviewData {
-    const index = normalizeIndex(readJson(paths.indexPath, {}));
+    const index = normalizeIndex(readIndex(paths.indexPath));
     const events = readJsonl(paths.eventsPath);
 
     const bucketCounts = Object.fromEntries(

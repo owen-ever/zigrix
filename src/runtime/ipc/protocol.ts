@@ -4,7 +4,6 @@ export const SUPERVISOR_IPC_METHODS = [
   'recovery.requestProviderBlock',
   'recovery.ackAndRebind',
   'recovery.resumeWithMarker',
-  'room.adopt',
   'room.project',
   'room.steer',
   'room.list',
@@ -47,7 +46,7 @@ export type RoomListResult = {
   truncated: boolean;
 };
 
-const IPC_ERROR_CODES: readonly SupervisorIpcFailure['error']['code'][] = [
+export const SUPERVISOR_IPC_ERROR_CODES: readonly SupervisorIpcFailure['error']['code'][] = [
   'unauthorized', 'invalid_request', 'not_found', 'capability_unsupported', 'internal', 'timeout', 'protocol',
 ];
 
@@ -101,12 +100,12 @@ export function parseResponse(raw: string, expectedId: string): SupervisorIpcRes
   }
   if (Object.keys(value).some((key) => !['id', 'ok', 'error'].includes(key)) || !isRecord(value.error) ||
       Object.keys(value.error).some((key) => !['code', 'message'].includes(key)) ||
-      !(IPC_ERROR_CODES as readonly unknown[]).includes(value.error.code) || typeof value.error.message !== 'string') {
+      !(SUPERVISOR_IPC_ERROR_CODES as readonly unknown[]).includes(value.error.code) || typeof value.error.message !== 'string') {
     throw new SupervisorIpcError('protocol', 'Supervisor IPC failure response is invalid');
   }
   return value as SupervisorIpcFailure;
 }
 
 export function isSupervisorIpcErrorCode(value: unknown): value is SupervisorIpcFailure['error']['code'] {
-  return (IPC_ERROR_CODES as readonly unknown[]).includes(value);
+  return (SUPERVISOR_IPC_ERROR_CODES as readonly unknown[]).includes(value);
 }

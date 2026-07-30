@@ -54,7 +54,7 @@ describe('doctor and reset flows', () => {
       expect(payload.summary).toMatchObject({ ready: false });
       expect(payload).toMatchObject({
         providerRegistry: { configured: 2, runtimes: ['claude', 'codex'], supportedRuntimes: ['codex', 'claude'], ready: true },
-        supervisor: { id: 'orch-native', eligible: true, presentInRegistry: true },
+        orchestrator: { id: 'orch-native', eligible: true, presentInRegistry: true },
       });
       expect(payload.static.every((check) => check.status !== 'fail')).toBe(true);
       expect(payload.live.some((check) => check.status === 'fail')).toBe(true);

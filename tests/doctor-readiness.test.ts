@@ -50,6 +50,10 @@ function zodLoadFailure(configPath: string): Error {
   throw new Error('Expected configuration loading to fail.');
 }
 
+function validIndexEntry(taskId = 'TASK-20260730-001') {
+  return { schemaVersion: 2, taskId, revision: 0, title: 'Task', status: 'OPEN', updatedAt: '2026-07-30T00:00:00.000Z' };
+}
+
 describe('doctor readiness', () => {
   it('does not create a supervisor socket or leader lock while probing an absent supervisor', async () => {
     const { paths, loaded } = createState();
@@ -66,6 +70,8 @@ describe('doctor readiness', () => {
 
     expect(text).toContain('- config: ok — No issue observed.');
     expect(text).toContain('- paths: ok — No issue observed.');
+    expect(text).toContain('- Orchestrator config: ready');
+    expect(text).not.toContain('- Supervisor: ready');
   });
 
 
@@ -133,6 +139,19 @@ describe('doctor readiness', () => {
     expect(check(report, 'room-manifests')).toMatchObject({ status: 'fail' });
     expect(report.static.every((entry) => entry.status !== 'fail')).toBe(true);
     expect(check(report, 'supervisor-probe')).toMatchObject({ status: 'fail' });
+  });
+  it.each([
+    ['a corrupt envelope', { schemaVersion: 2, generatedAt: 'not-a-timestamp', tasks: [] }],
+    ['a corrupt entry', { schemaVersion: 2, generatedAt: '2026-07-30T00:00:00.000Z', tasks: [{ ...validIndexEntry(), updatedAt: 'invalid' }] }],
+    ['a duplicate entry', { schemaVersion: 2, generatedAt: '2026-07-30T00:00:00.000Z', tasks: [validIndexEntry(), validIndexEntry()] }],
+  ])('fails graph readiness for %s', async (_label, index) => {
+    const { paths, loaded } = createState();
+    fs.writeFileSync(paths.indexFile, JSON.stringify(index));
+
+    const report = await gatherDoctor(loaded, paths);
+
+    expect(check(report, 'task-index')).toMatchObject({ status: 'fail', reason: 'Task index is invalid.' });
+    expect(report.summary.ready).toBe(false);
   });
   it('fails graph readiness for a symlinked room entry', async () => {
     const { root, paths, loaded } = createState();

@@ -9,6 +9,7 @@ import type { ZigrixPaths } from './state/paths.js';
 import { probeSupervisor } from './runtime/supervisor.js';
 import { readRoomManifest } from './runtime/rooms/manifest.js';
 import { buildFreshTaskIndex, readAudit, type TaskIndex } from './state/task-audit.js';
+import { validateTaskIndex } from './state/verify.js';
 
 
 const BASELINE_REQUIRED_ROLES: StandardAgentRole[] = ['orchestrator', 'qa'];
@@ -152,9 +153,10 @@ function graphReadiness(paths: ZigrixPaths): ReadinessCheck[] {
   } else {
     try {
       if (fs.statSync(paths.indexFile).size > GRAPH_MAX_FILE_BYTES) throw new Error('too_large');
-      const value = JSON.parse(fs.readFileSync(paths.indexFile, 'utf8')) as Partial<TaskIndex>;
-      if (value.schemaVersion !== 2 || !Array.isArray(value.tasks)) throw new Error('invalid');
-      persistedIndex = value as TaskIndex;
+      const value = JSON.parse(fs.readFileSync(paths.indexFile, 'utf8')) as unknown;
+      const validation = validateTaskIndex(value);
+      if (!validation.ok || !validation.index) throw new Error('invalid');
+      persistedIndex = validation.index;
       checks.push(readinessCheck('task-index', 'ok', undefined, Date.now() - indexStart));
     } catch {
       checks.push(readinessCheck('task-index', 'fail', 'Task index is invalid.', Date.now() - indexStart));
@@ -205,8 +207,8 @@ function graphReadiness(paths: ZigrixPaths): ReadinessCheck[] {
   try {
     const freshIndex = buildFreshTaskIndex(paths);
     const stale = persistedIndex !== undefined && JSON.stringify(
-      persistedIndex.tasks.map((task) => [task.taskId, task.revision, task.status]).sort(),
-    ) !== JSON.stringify(freshIndex.tasks.map((task) => [task.taskId, task.revision, task.status]).sort());
+      [...persistedIndex.tasks].sort((left, right) => left.taskId.localeCompare(right.taskId)),
+    ) !== JSON.stringify([...freshIndex.tasks].sort((left, right) => left.taskId.localeCompare(right.taskId)));
     checks.push(readinessCheck('projection-integrity', stale ? 'warn' : 'ok', stale ? 'Task index is stale.' : undefined, Date.now() - projectionStart));
   } catch {
     checks.push(readinessCheck('projection-integrity', 'fail', 'Task projection is invalid.', Date.now() - projectionStart));
@@ -230,7 +232,7 @@ export async function gatherDoctor(loaded: LoadedConfig, paths: ZigrixPaths): Pr
       supportedRuntimes: ['codex', 'claude'],
       ready: Object.keys(config.agents.registry).length > 0,
     },
-    supervisor: configConsistency.orchestrator,
+    orchestrator: configConsistency.orchestrator,
     configConsistency,
   };
   const warnings: string[] = [];
@@ -279,7 +281,7 @@ export function renderDoctorText(payload: Record<string, any>): string {
     `- Config: ${payload.paths?.configPath ?? 'missing'}`,
     `- Rules dir: ${payload.rules?.dir ?? 'missing'} (${payload.rules?.count ?? 0} files)`,
     `- Provider registry: ${payload.providerRegistry?.configured ?? 0} configured`,
-    `- Supervisor: ${payload.supervisor?.eligible ? 'ready' : 'not ready'}`,
+    `- Orchestrator config: ${payload.orchestrator?.eligible ? 'ready' : 'not ready'}`,
     `- Non-login PATH reach (zigrix): ${payload.pathReach?.zigrixInNonLoginPath ? `yes (${payload.pathReach?.zigrixNonLoginLocation})` : 'no'}`,
     `- Config consistency: ${payload.configConsistency?.ok ? 'ok' : 'issues found'}`,
     `- Ready: ${payload.summary?.ready ? 'yes' : 'no'}`,

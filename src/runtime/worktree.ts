@@ -37,6 +37,18 @@ function git(cwd: string, args: string[]): string {
     throw new Error(`git ${args.join(' ')} failed: ${String(detail ?? error).trim()}`);
   }
 }
+function existingBranchRef(cwd: string, branch: string): string | undefined {
+  const ref = `refs/heads/${branch}`;
+  try {
+    execFileSync('git', ['-C', cwd, 'show-ref', '--verify', '--quiet', ref], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch (error) {
+    if ((error as { status?: unknown }).status === 1) return undefined;
+    throw error;
+  }
+  return git(cwd, ['rev-parse', '--verify', ref]);
+}
 
 function isBusy(error: unknown): boolean {
   return error instanceof Error && 'code' in error && error.code === 'pending_commit_conflict' && error.message.startsWith('Lock is busy:');
@@ -121,7 +133,6 @@ export function createRoomWorktree(input: CreateRoomWorktreeInput): RoomWorktree
   const repo = repositoryDetails(input.repoPath);
   const branch = roomBranch(input.taskId, input.roomId);
   const baseRef = input.baseRef ?? 'HEAD';
-  const base: RoomBase = { sha: resolveBaseRef(input.repoPath, baseRef), ref: baseRef };
   const repoRoot = primaryWorktreeRoot(input.repoPath);
   const worktreePath = path.resolve(input.worktreePath ?? defaultWorktreePath(repoRoot, repo, input.taskId, input.roomId));
   if (input.worktreePath !== undefined && explicitWorktreePathIsUnsafe(worktreePath, repoRoot)) {
@@ -130,18 +141,20 @@ export function createRoomWorktree(input: CreateRoomWorktreeInput): RoomWorktree
   const lock = acquireRepositoryLock(repo.commonDir, `worktree-${process.pid}-${Date.now()}-${Math.random()}`);
   try {
     if (fs.existsSync(worktreePath)) {
+      const base: RoomBase = { sha: resolveBaseRef(input.repoPath, baseRef), ref: baseRef };
       verifyLinkedWorktree(repo, worktreePath, branch, base.sha);
-    } else {
-      fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
-      let existingBranch: string | undefined;
-      try { existingBranch = git(input.repoPath, ['rev-parse', '--verify', `refs/heads/${branch}`]); } catch { /* create below */ }
-      if (existingBranch !== undefined && existingBranch !== base.sha) throw new Error(`Existing branch does not match base for room ${input.roomId}`);
-      git(input.repoPath, existingBranch === undefined
-        ? ['worktree', 'add', '--no-checkout', '-b', branch, worktreePath, base.sha]
-        : ['worktree', 'add', '--no-checkout', worktreePath, branch]);
-      git(worktreePath, ['checkout', branch]);
-      verifyLinkedWorktree(repo, worktreePath, branch, base.sha);
+      return { repo, base, worktree: { path: worktreePath, branch, createdAt: input.createdAt ?? new Date().toISOString() } };
     }
+
+    fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
+    const existingBranch = existingBranchRef(input.repoPath, branch);
+    const base: RoomBase = { sha: resolveBaseRef(input.repoPath, baseRef), ref: baseRef };
+    if (existingBranch !== undefined && existingBranch !== base.sha) throw new Error(`Existing branch does not match base for room ${input.roomId}`);
+    git(input.repoPath, existingBranch === undefined
+      ? ['worktree', 'add', '--no-checkout', '-b', branch, worktreePath, base.sha]
+      : ['worktree', 'add', '--no-checkout', worktreePath, branch]);
+    git(worktreePath, ['checkout', branch]);
+    verifyLinkedWorktree(repo, worktreePath, branch, base.sha);
     return { repo, base, worktree: { path: worktreePath, branch, createdAt: input.createdAt ?? new Date().toISOString() } };
   } finally { lock.release(); }
 }

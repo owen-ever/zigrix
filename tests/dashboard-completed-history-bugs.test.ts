@@ -40,7 +40,11 @@ function createHome() {
   };
 
   fs.writeFileSync(path.join(zigrixHome, 'zigrix.config.json'), JSON.stringify(config));
-  fs.writeFileSync(path.join(zigrixHome, 'index.json'), '{}');
+  fs.writeFileSync(path.join(zigrixHome, 'index.json'), JSON.stringify({
+    schemaVersion: 2,
+    generatedAt: '2026-03-25T00:00:00.000Z',
+    tasks: [],
+  }));
   fs.writeFileSync(path.join(zigrixHome, 'tasks.jsonl'), '');
 
   return { zigrixHome, tasksDir, evidenceDir, agentsDir };
@@ -363,5 +367,57 @@ describe('dashboard completed-task behavior regressions', () => {
     expect(executionUnits[0]?.workPackages[0]?.status).toBe('DONE');
     expect(detail.evidence.merged?.presentAgents).toEqual(['qa-main']);
     expect(detail.evidence.agents.map((agent) => agent.agentId)).toContain('qa-main');
+  });
+  it('surfaces malformed interior audit rows instead of omitting them', async () => {
+    fs.writeFileSync(
+      path.join(home.zigrixHome, 'tasks.jsonl'),
+      `${JSON.stringify({ taskId: 'DEV-TEST-007', event: 'task_created' })}\nnot json\n${JSON.stringify({ taskId: 'DEV-TEST-007', event: 'reported' })}\n`,
+    );
+    const { createZigrixStore } = await import('../dashboard/src/lib/zigrix-store.js');
+
+    expect(() => createZigrixStore({ zigrixHome: home.zigrixHome }).loadOverview()).toThrow(
+      /Malformed audit row 2/,
+    );
+  });
+
+  it('surfaces torn audit tails instead of returning partial task detail', async () => {
+    fs.writeFileSync(
+      path.join(home.zigrixHome, 'tasks.jsonl'),
+      `${JSON.stringify({ taskId: 'DEV-TEST-008', event: 'task_created' })}\n{"taskId":`,
+    );
+    const { createZigrixStore } = await import('../dashboard/src/lib/zigrix-store.js');
+
+    expect(() => createZigrixStore({ zigrixHome: home.zigrixHome }).loadTaskDetail('DEV-TEST-008')).toThrow(
+      /torn trailing bytes/,
+    );
+  });
+
+  it('surfaces invalid index envelopes instead of treating them as empty', async () => {
+    fs.writeFileSync(path.join(home.zigrixHome, 'index.json'), '{}');
+    const { createZigrixStore } = await import('../dashboard/src/lib/zigrix-store.js');
+
+    expect(() => createZigrixStore({ zigrixHome: home.zigrixHome }).loadOverview()).toThrow(
+      /Invalid task index envelope/,
+    );
+  });
+
+  it('surfaces non-ENOENT index read failures', async () => {
+    const indexPath = path.join(home.zigrixHome, 'index.json');
+    fs.rmSync(indexPath);
+    fs.mkdirSync(indexPath);
+    const { createZigrixStore } = await import('../dashboard/src/lib/zigrix-store.js');
+
+    expect(() => createZigrixStore({ zigrixHome: home.zigrixHome }).loadOverview()).toThrow();
+  });
+
+  it('returns empty dashboard data when the index and audit are absent', async () => {
+    fs.rmSync(path.join(home.zigrixHome, 'index.json'));
+    fs.rmSync(path.join(home.zigrixHome, 'tasks.jsonl'));
+    const { createZigrixStore } = await import('../dashboard/src/lib/zigrix-store.js');
+
+    const overview = createZigrixStore({ zigrixHome: home.zigrixHome }).loadOverview();
+
+    expect(overview.activeTasks).toEqual([]);
+    expect(overview.taskHistory).toEqual([]);
   });
 });

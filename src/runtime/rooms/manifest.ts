@@ -2,9 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { acquireDirectoryLock } from '../../state/task-store.js';
 
-export type RoomProviderSession = {
-  provider: string;
-  sessionId: string;
+export type LegacyRoomWorktree = {
+  path: string;
 };
 
 export type RoomRepository = {
@@ -36,9 +35,7 @@ export type RoomManifest = {
   };
   repo?: RoomRepository;
   base?: RoomBase;
-  // The broad legacy shape keeps W1 manifests readable during rollout.
-  worktree?: RoomWorktree | Record<string, unknown>;
-  providerSessions?: RoomProviderSession[];
+  worktree?: RoomWorktree | LegacyRoomWorktree;
 };
 const ROOM_LOCK_WAIT_MS = 5_000;
 const ROOM_LOCK_POLL_MS = 5;
@@ -93,7 +90,7 @@ function validateManifest(value: unknown, roomId: string): RoomManifest {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`Invalid room manifest: ${roomId}`);
   const manifest = value as Partial<RoomManifest>;
   const leaseEpoch = manifest.leaseEpoch;
-  if (Object.keys(manifest).some((key) => !['schemaVersion', 'roomId', 'taskId', 'leaseEpoch', 'child', 'repo', 'base', 'worktree', 'providerSessions'].includes(key)) ||
+  if (Object.keys(manifest).some((key) => !['schemaVersion', 'roomId', 'taskId', 'leaseEpoch', 'child', 'repo', 'base', 'worktree'].includes(key)) ||
       manifest.schemaVersion !== 1 || manifest.roomId !== roomId || typeof manifest.taskId !== 'string' || manifest.taskId.length === 0 ||
       !Number.isSafeInteger(leaseEpoch) || leaseEpoch === undefined || leaseEpoch < 1) {
     throw new Error(`Invalid room manifest: ${roomId}`);
@@ -114,17 +111,13 @@ function validateManifest(value: unknown, roomId: string): RoomManifest {
   }
   if (manifest.worktree !== undefined) {
     if (!record(manifest.worktree)) throw new Error(`Invalid room worktree: ${roomId}`);
-    const keys = Object.keys(manifest.worktree);
-    const legacy = keys.length === 1 && keys[0] === 'path' && nonEmpty(manifest.worktree.path);
+    const worktree: Record<string, unknown> = manifest.worktree;
+    const keys = Object.keys(worktree);
+    const legacy = keys.length === 1 && keys[0] === 'path' && nonEmpty(worktree.path);
     const current = keys.length === 3 && keys.every((key) => ['path', 'branch', 'createdAt'].includes(key)) &&
-      nonEmpty(manifest.worktree.path) && nonEmpty(manifest.worktree.branch) &&
-      nonEmpty(manifest.worktree.createdAt) && !Number.isNaN(Date.parse(manifest.worktree.createdAt));
+      nonEmpty(worktree.path) && nonEmpty(worktree.branch) &&
+      typeof worktree.createdAt === 'string' && nonEmpty(worktree.createdAt) && !Number.isNaN(Date.parse(worktree.createdAt));
     if (!legacy && !current) throw new Error(`Invalid room worktree: ${roomId}`);
-  }
-  if (manifest.providerSessions !== undefined && (!Array.isArray(manifest.providerSessions) ||
-      manifest.providerSessions.some((session) => !record(session) || Object.keys(session).some((key) => !['provider', 'sessionId'].includes(key)) ||
-        !nonEmpty(session.provider) || !nonEmpty(session.sessionId)))) {
-    throw new Error(`Invalid room provider sessions: ${roomId}`);
   }
   if (manifest.child !== undefined) {
     if (!manifest.child || typeof manifest.child !== 'object' || Array.isArray(manifest.child) ||

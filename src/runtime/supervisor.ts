@@ -5,7 +5,7 @@ import path from 'node:path';
 import { authenticateSupervisorIpc, callSupervisorIpc } from './ipc/client.js';
 import { startSupervisorIpcServer, type SupervisorIpcServer } from './ipc/server.js';
 import { runCodexGoldenPath, type CodexGoldenPathOptions, type CodexGoldenPathResult } from './golden-path.js';
-import { adoptRoomManifest, assertRoomId, readRoomManifest, writeRoomManifest, type RoomManifest } from './rooms/manifest.js';
+import { assertRoomId, readRoomManifest, writeRoomManifest, type RoomManifest } from './rooms/manifest.js';
 import { acquireDirectoryLock, digestValue, readProcessIdentity, readTaskMetadata } from '../state/task-store.js';
 import { findAuditCommand } from '../state/task-audit.js';
 import { executeTaskCommand, listOperationalRequests, recoverPendingCommit, requestProviderBlock, resolveBlockRequest, resolveOrchestratorPrincipal } from '../state/task-commands.js';
@@ -52,7 +52,7 @@ export type RoomAdoptionResult = {
   leaseEpoch: number;
   child: 'no_child' | 'adopted' | 'orphaned';
   journal: 'no_journal' | 'reconciled';
-  worktree: 'no_worktree' | 'orphan_worktree';
+  worktree: 'no_worktree' | 'worktree_present';
 };
 export type RoomSteerRequest =
   | {
@@ -109,7 +109,6 @@ export type NativeGatewaySupervisor = {
   projectRoom(input: { roomId: string }): Promise<RoomProjection>;
   listRooms(input: { taskId?: string; limit?: number }): Promise<RoomListResult>;
   steerRoom(input: RoomSteerRequest): Promise<RoomSteerResult>;
-  markSteerConsumed(input: { roomId: string; steerId: string; leaseEpoch: number; actor: string }): void;
   close(): Promise<void>;
 };
 type SupervisorProbe = {
@@ -346,8 +345,8 @@ function roomListRow(
   const reason = latestBlocked?.payload.reason;
   const provider = latestBlocked?.payload.provider;
   const stage = latestBlocked?.payload.stage;
-  const worktree = manifest.worktree;
-  const currentWorktree = worktree && typeof worktree === 'object' &&
+  const worktree = manifest.worktree as Record<string, unknown> | undefined;
+  const currentWorktree = worktree &&
     typeof worktree.path === 'string' && typeof worktree.branch === 'string' &&
     manifest.base?.sha
     ? { path: worktree.path, branch: worktree.branch, baseSha: manifest.base.sha }
@@ -750,8 +749,8 @@ function reconcileJournal(baseDir: string, roomDir: string, roomId: string): Roo
   return 'reconciled';
 }
 
-function classifyWorktreeOrphans(manifest: RoomManifest): RoomAdoptionResult['worktree'] {
-  return manifest.worktree === undefined ? 'no_worktree' : 'orphan_worktree';
+function worktreePresence(manifest: RoomManifest): RoomAdoptionResult['worktree'] {
+  return manifest.worktree === undefined ? 'no_worktree' : 'worktree_present';
 }
 
 function adoptRooms(baseDir: string): RoomAdoptionResult[] {
@@ -770,7 +769,7 @@ function adoptRooms(baseDir: string): RoomAdoptionResult[] {
       manifest,
       child: verifyAdoptedChild(manifest),
       journal: reconcileJournal(baseDir, path.join(roomsDir, entry.name), manifest.roomId),
-      worktree: classifyWorktreeOrphans(manifest),
+      worktree: worktreePresence(manifest),
     });
   }
   return preflight.map(({ manifest, child, journal, worktree }) => {
@@ -825,7 +824,6 @@ async function attachIfRunning(socketPath: string, tokenPath: string, token: str
       steerRoom(input) {
         return callSupervisorIpc(socketPath, token, 'room.steer', input) as Promise<RoomSteerResult>;
       },
-      markSteerConsumed: () => {},
       close: async () => {},
     };
   } catch (error) {
@@ -982,16 +980,6 @@ export async function startOrAttachSupervisor(paths: ZigrixPaths): Promise<Nativ
       }
       if (method === 'room.list') return listRooms(paths, sessions, scheduler, scheduledRecipients, parseRoomList(params));
       if (method === 'room.steer') return steerRoom(paths.baseDir, sessions, parseRoomSteer(params));
-      if (method === 'room.adopt') {
-        if (!params || typeof params !== 'object' || Array.isArray(params) ||
-            Object.keys(params).some((key) => key !== 'roomId') ||
-            typeof (params as { roomId?: unknown }).roomId !== 'string') {
-          throw Object.assign(new Error('room.adopt requires roomId'), { code: 'invalid_request' });
-        }
-        const roomId = (params as { roomId: string }).roomId;
-        assertRoomId(roomId);
-        return adoptRoomManifest(paths.baseDir, roomId);
-      }
       throw Object.assign(new Error(`Unknown supervisor method: ${method}`), { code: 'invalid_request' });
     });
     const ownedSocket = ipc.socketIdentity;
@@ -1016,9 +1004,6 @@ export async function startOrAttachSupervisor(paths: ZigrixPaths): Promise<Nativ
       },
       steerRoom(input) {
         return steerRoom(paths.baseDir, sessions, input);
-      },
-      markSteerConsumed(input) {
-        markSteerConsumed(paths.baseDir, input);
       },
       close: async () => {
         let closed = false;

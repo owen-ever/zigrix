@@ -5,6 +5,8 @@ import path from 'node:path';
 import { readEventLog } from './events.js';
 import type { ZigrixPaths } from './paths.js';
 import type { CommandReceipt, OperationalRequest, PendingCommit, SubmissionRecord, TaskAuditEvent, TaskMetadataV2, TaskUnit } from './task-model.js';
+import { isTaskStatus } from './task-model.js';
+import type { TaskIndex } from './task-audit.js';
 import { digestValue, readTaskMetadata } from './task-store.js';
 
 const MUTATING_COMMANDS = new Set([
@@ -611,37 +613,55 @@ function verifyTask(paths: ZigrixPaths, snapshot: TaskMetadataV2, events: TaskAu
   return { taskId: snapshot.taskId, status: snapshot.status, revision: snapshot.revision, ok: issues.length === 0, issues, requestCount: requests.length };
 }
 
-function verifyIndex(paths: ZigrixPaths, snapshots: TaskMetadataV2[]): Record<string, unknown> {
+export function validateTaskIndex(raw: unknown, snapshots?: TaskMetadataV2[]): { ok: boolean; issues: string[]; index?: TaskIndex } {
+  if (!isRecord(raw) || raw.schemaVersion !== 2 || !Number.isFinite(Date.parse(String(raw.generatedAt ?? ''))) || !Array.isArray(raw.tasks) ||
+      Object.keys(raw).some((key) => !['schemaVersion', 'generatedAt', 'tasks'].includes(key))) {
+    return { ok: false, issues: ['index has an invalid schema-2 envelope'] };
+  }
+
   const issues: string[] = [];
+  const indexed = new Map<string, TaskIndex['tasks'][number]>();
+  for (const value of raw.tasks) {
+    if (!isRecord(value) || typeof value.taskId !== 'string' || !value.taskId ||
+        value.schemaVersion !== 2 || typeof value.revision !== 'number' || !Number.isSafeInteger(value.revision) || value.revision < 0 ||
+        typeof value.title !== 'string' || !value.title || !isTaskStatus(value.status) ||
+        !Number.isFinite(Date.parse(String(value.updatedAt ?? ''))) ||
+        Object.keys(value).some((key) => !['taskId', 'schemaVersion', 'revision', 'title', 'status', 'updatedAt'].includes(key)) ||
+        indexed.has(value.taskId)) {
+      issues.push('index has an invalid or duplicate task entry');
+      continue;
+    }
+    indexed.set(value.taskId, value as TaskIndex['tasks'][number]);
+  }
+
+  if (snapshots) {
+    if (indexed.size !== snapshots.length) issues.push(`index task count mismatch: expected ${snapshots.length}, got ${indexed.size}`);
+    for (const snapshot of snapshots) {
+      const entry = indexed.get(snapshot.taskId);
+      if (!entry) {
+        issues.push(`index is missing ${snapshot.taskId}`);
+        continue;
+      }
+      if (entry.revision !== snapshot.revision || entry.title !== snapshot.title ||
+          entry.status !== snapshot.status || entry.updatedAt !== snapshot.updatedAt) issues.push(`index entry for ${snapshot.taskId} differs from metadata source of truth`);
+    }
+    for (const taskId of indexed.keys()) if (!snapshots.some((snapshot) => snapshot.taskId === taskId)) issues.push(`index contains unknown task ${taskId}`);
+  }
+
+  return issues.length === 0
+    ? { ok: true, issues, index: raw as TaskIndex }
+    : { ok: false, issues };
+}
+
+function verifyIndex(paths: ZigrixPaths, snapshots: TaskMetadataV2[]): Record<string, unknown> {
   let raw: unknown;
   try {
     raw = readJson(paths.indexFile);
   } catch (error) {
     return { ok: false, issues: [`index.json is missing or unreadable: ${error instanceof Error ? error.message : String(error)}`] };
   }
-  if (!isRecord(raw) || raw.schemaVersion !== 2 || !Number.isFinite(Date.parse(String(raw.generatedAt ?? ''))) || !Array.isArray(raw.tasks)) {
-    return { ok: false, issues: ['index has an invalid schema-2 envelope'] };
-  }
-  const indexed = new Map<string, Record<string, unknown>>();
-  for (const value of raw.tasks) {
-    if (!isRecord(value) || typeof value.taskId !== 'string' || indexed.has(value.taskId)) {
-      issues.push('index has an invalid or duplicate task entry');
-      continue;
-    }
-    indexed.set(value.taskId, value);
-  }
-  if (indexed.size !== snapshots.length) issues.push(`index task count mismatch: expected ${snapshots.length}, got ${indexed.size}`);
-  for (const snapshot of snapshots) {
-    const entry = indexed.get(snapshot.taskId);
-    if (!entry) {
-      issues.push(`index is missing ${snapshot.taskId}`);
-      continue;
-    }
-    if (entry.schemaVersion !== 2 || entry.revision !== snapshot.revision || entry.title !== snapshot.title ||
-        entry.status !== snapshot.status || entry.updatedAt !== snapshot.updatedAt) issues.push(`index entry for ${snapshot.taskId} differs from metadata source of truth`);
-  }
-  for (const taskId of indexed.keys()) if (!snapshots.some((snapshot) => snapshot.taskId === taskId)) issues.push(`index contains unknown task ${taskId}`);
-  return { ok: issues.length === 0, issues };
+  const validation = validateTaskIndex(raw, snapshots);
+  return { ok: validation.ok, issues: validation.issues };
 }
 
 export function verifyState(paths: ZigrixPaths): Record<string, unknown> {
