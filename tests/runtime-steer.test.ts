@@ -16,6 +16,14 @@ function bumpLease(baseDir: string, leaseEpoch: number) { writeRoomManifest(base
 function recoverSending(baseDir: string, key: string) { const initial = intent('room-a', key); appendSteerJournal(baseDir, initial); appendSteerJournal(baseDir, { ...initial, phase: 'sending', at: new Date().toISOString(), attempt: 1, attemptId: `${key}-attempt-1`, startedAt: new Date().toISOString() }); return reconcileSteerJournal(baseDir, 'room-a')[0]!; }
 
 describe('runtime steer journal', () => {
+  it('hashes an absent turnId identically to an explicit undefined so existing journals still verify', () => {
+    // The read path omits turnId when undefined while older writers passed it explicitly.
+    // canonicalJson drops undefined-valued keys, so both forms must produce one digest;
+    // if that ever diverges, every pre-existing no-turn journal becomes unverifiable.
+    const base = { recipient: 'codex:primary', kind: 'input' as const, payload: { text: 'hi' } };
+    expect(digestSteerIntent(base)).toBe(digestSteerIntent({ ...base, turnId: undefined }));
+    expect(digestSteerIntent(base)).not.toBe(digestSteerIntent({ ...base, turnId: 'turn-1' }));
+  });
   it('persists durable parent shape, identity, recipient and actor', async () => {
     const baseDir = setup();
     const event = await dispatchSteer(request(baseDir, async () => ({ acknowledged: true })));
