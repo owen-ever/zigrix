@@ -262,14 +262,19 @@ describe('runtime steer journal', () => {
     // Each case uses its own recipient: the first delivery_unknown correctly halts a
     // recipient, so reusing one would prove the halt rather than the interpretation.
     for (const [key, recipient, malformed] of [
-      ['bad-reason', 'codex:one', { acknowledged: false, reason: 123 }],
       ['bad-ack', 'codex:two', { acknowledged: 'yes' }],
       ['not-object', 'codex:three', null],
     ] as const) {
       const event = await dispatchSteer(request(baseDir, async () => malformed as never, { idempotencyKey: key, recipient }));
       expect(event.phase).toBe('delivery_unknown');
     }
-    expect(readSteerJournal(baseDir, 'room-a').filter((row) => row.phase === 'delivery_unknown')).toHaveLength(3);
+    expect(readSteerJournal(baseDir, 'room-a').filter((row) => row.phase === 'delivery_unknown')).toHaveLength(2);
+
+    // A definitive rejection stays a rejection even when only its reason is unreadable:
+    // downgrading it to uncertainty would halt the recipient over a cosmetic field.
+    const rejected = await dispatchSteer(request(baseDir, async () => ({ acknowledged: false, reason: 123 }) as never, { idempotencyKey: 'bad-reason', recipient: 'codex:one' }));
+    expect(rejected.phase).toBe('rejected');
+    expect(rejected.reason).toContain('unreadable reason');
   });
   it('reserves acknowledged-plus-consumed capacity for concurrent providers', async () => {
     const baseDir = setup();

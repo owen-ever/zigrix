@@ -78,13 +78,20 @@ async function deliver(input: { baseDir: string; provider: SteerProvider; actor:
     : complete(input.baseDir, sending, input.actor, input.now, 'rejected', { reason: outcome.reason });
 }
 
-/** Throws for any result we cannot interpret, so the caller records provider uncertainty. */
+/**
+ * Throws only when the acknowledgement itself is uninterpretable, so the caller records
+ * provider uncertainty. A definitive `acknowledged: false` stays a rejection even when its
+ * optional reason is unusable — downgrading it to uncertainty would halt the recipient over
+ * a cosmetic field.
+ */
 function interpretProviderResult(result: RoomSteerProviderResult): { phase: 'acknowledged'; consumed: boolean } | { phase: 'rejected'; reason: string } {
   if (result === null || typeof result !== 'object') throw new Error('Provider returned a malformed steer result');
   if (typeof result.acknowledged !== 'boolean') throw new Error('Provider steer result is missing a boolean acknowledgement');
   if (result.acknowledged) return { phase: 'acknowledged', consumed: result.consumed === true };
-  if (result.reason !== undefined && typeof result.reason !== 'string') throw new Error('Provider steer rejection reason is not a string');
-  return { phase: 'rejected', reason: boundedReason(result.reason ?? 'Provider rejected steer write') };
+  const reason = typeof result.reason === 'string' ? result.reason
+    : result.reason === undefined ? 'Provider rejected steer write'
+    : 'Provider rejected steer write with an unreadable reason';
+  return { phase: 'rejected', reason: boundedReason(reason) };
 }
 
 /** Durably create an intent and its exact provider write before calling the provider. */
