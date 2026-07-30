@@ -255,6 +255,22 @@ describe('runtime steer journal', () => {
       restore();
     }
   });
+  it('records delivery_unknown for a malformed provider result instead of stranding the steer', async () => {
+    const baseDir = setup();
+    // A provider result we cannot interpret is provider-domain uncertainty, not a local
+    // failure: it must still reach a terminal row rather than leave the steer at sending.
+    // Each case uses its own recipient: the first delivery_unknown correctly halts a
+    // recipient, so reusing one would prove the halt rather than the interpretation.
+    for (const [key, recipient, malformed] of [
+      ['bad-reason', 'codex:one', { acknowledged: false, reason: 123 }],
+      ['bad-ack', 'codex:two', { acknowledged: 'yes' }],
+      ['not-object', 'codex:three', null],
+    ] as const) {
+      const event = await dispatchSteer(request(baseDir, async () => malformed as never, { idempotencyKey: key, recipient }));
+      expect(event.phase).toBe('delivery_unknown');
+    }
+    expect(readSteerJournal(baseDir, 'room-a').filter((row) => row.phase === 'delivery_unknown')).toHaveLength(3);
+  });
   it('reserves acknowledged-plus-consumed capacity for concurrent providers', async () => {
     const baseDir = setup();
     const payload = { text: 'x'.repeat(25 * 1024) };

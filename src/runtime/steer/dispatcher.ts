@@ -62,16 +62,29 @@ function complete(baseDir: string, request: SteerJournalEvent, actor: string, no
   });
 }
 async function deliver(input: { baseDir: string; provider: SteerProvider; actor: string; now?: () => Date }, sending: SteerJournalEvent): Promise<SteerJournalEvent> {
-  let result: RoomSteerProviderResult;
+  // Provider-domain failures — including a malformed result we cannot interpret — are
+  // uncertainty and become delivery_unknown. Durable append failures are NOT caught here:
+  // a disk error must propagate as itself rather than masquerade as provider uncertainty.
+  let outcome: { phase: 'acknowledged'; consumed: boolean } | { phase: 'rejected'; reason: string };
   try {
-    result = await input.provider(sendingRequest(sending));
+    const result = await input.provider(sendingRequest(sending));
+    outcome = interpretProviderResult(result);
   } catch (error) {
     if (error instanceof StaleSteerTransitionError || error instanceof StaleSteerLeaseError) throw error;
     return complete(input.baseDir, sending, input.actor, input.now, 'delivery_unknown', { reason: boundedReason(error instanceof Error ? error.message : 'Provider write outcome is unknown') });
   }
-  return result.acknowledged
-    ? complete(input.baseDir, sending, input.actor, input.now, 'acknowledged', { ackSource: 'provider_ack' }, result.consumed === true)
-    : complete(input.baseDir, sending, input.actor, input.now, 'rejected', { reason: boundedReason(result.reason ?? 'Provider rejected steer write') });
+  return outcome.phase === 'acknowledged'
+    ? complete(input.baseDir, sending, input.actor, input.now, 'acknowledged', { ackSource: 'provider_ack' }, outcome.consumed)
+    : complete(input.baseDir, sending, input.actor, input.now, 'rejected', { reason: outcome.reason });
+}
+
+/** Throws for any result we cannot interpret, so the caller records provider uncertainty. */
+function interpretProviderResult(result: RoomSteerProviderResult): { phase: 'acknowledged'; consumed: boolean } | { phase: 'rejected'; reason: string } {
+  if (result === null || typeof result !== 'object') throw new Error('Provider returned a malformed steer result');
+  if (typeof result.acknowledged !== 'boolean') throw new Error('Provider steer result is missing a boolean acknowledgement');
+  if (result.acknowledged) return { phase: 'acknowledged', consumed: result.consumed === true };
+  if (result.reason !== undefined && typeof result.reason !== 'string') throw new Error('Provider steer rejection reason is not a string');
+  return { phase: 'rejected', reason: boundedReason(result.reason ?? 'Provider rejected steer write') };
 }
 
 /** Durably create an intent and its exact provider write before calling the provider. */

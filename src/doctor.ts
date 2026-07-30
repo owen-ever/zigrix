@@ -188,8 +188,9 @@ function graphReadiness(paths: ZigrixPaths): ReadinessCheck[] {
       } finally {
         directory.closeSync();
       }
-      // Directory iteration is not ordered; validate a sorted bounded prefix rather
-      // than scanning to EOF for global lexical ordering.
+      // Discovery stops at the room budget plus one entry. When that sentinel is hit the
+      // result is reported as bounded and no manifest is validated; manifests are only
+      // validated when discovery completed, so this never implies partial coverage.
       if (bounded) {
         checks.push(readinessCheck('room-manifests', 'warn', 'Room manifest check was bounded.', Date.now() - manifestsStart));
       } else {
