@@ -25,8 +25,8 @@ import {
 } from '../src/state/task-commands.js';
 import { MAX_UNIT_ID_LENGTH, type CommitResult, type OrchestratorPrincipal, type PendingCommit, type TaskMetadataV2 } from '../src/state/task-model.js';
 import { resolvePaths, type ZigrixPaths } from '../src/state/paths.js';
-import { acquireCreateLock, acquireTaskLock, canonicalJson, digestValue, readTaskMetadata, taskStorePaths } from '../src/state/task-store.js';
-import { updateTaskStatus } from '../src/state/tasks.js';
+import { acquireCreateLock, acquireTaskLock, canonicalJson, digestValue, normalizeLegacyV1, readTaskMetadata, taskStorePaths } from '../src/state/task-store.js';
+import { listTasks, updateTaskStatus } from '../src/state/tasks.js';
 import { verifyState } from '../src/state/verify.js';
 
 function makePaths(): ZigrixPaths {
@@ -83,6 +83,18 @@ function bind(paths: ZigrixPaths, snapshot: TaskMetadataV2, suffix: string): { s
 }
 
 describe('task command authority and recovery', () => {
+  it('lists canonical explicit task IDs outside the generated legacy pattern', () => {
+    const paths = makePaths();
+    const taskId = 'E2E-ACTIVE-dashboard-observer';
+    committed(createTask(paths, {
+      commandId: 'create-e2e-dashboard-observer',
+      taskId,
+      title: 'Dashboard observer',
+      description: 'Explicit canonical IDs remain visible through task list.',
+    }));
+
+    expect(listTasks(paths).map((task) => task.taskId)).toContain(taskId);
+  });
   it('enforces legal transitions and exact orchestrator authority', () => {
     const paths = makePaths();
     const initial = create(paths, '1');
@@ -1147,11 +1159,9 @@ describe('task command authority and recovery', () => {
       taskId: legacyTaskId, status: 'OPEN', title: 'legacy review', description: 'legacy review',
       requiredAgents: ['legacy-qa'], qaAgentId: 'legacy-qa', executionUnits: [],
     })}\n`);
-    const repairedLegacy = committed(executeTaskCommand(legacyPaths, legacyTaskId, {
-      operation: 'REPAIR_LEGACY', commandId: 'repair-legacy-review', expectedRevision: 0,
-      patch: { title: 'normalized legacy review' },
-    }, localOperatorPrincipal()));
-    expect(repairedLegacy.reviewPolicy).toEqual({
+    const repairedLegacy = normalizeLegacyV1(legacyPaths, legacyTaskId)?.snapshot;
+    expect(repairedLegacy).toBeDefined();
+    expect(repairedLegacy!.reviewPolicy).toEqual({
       qa: { required: true, agentId: 'legacy-qa' },
       security: { required: false, agentIds: [] },
     });

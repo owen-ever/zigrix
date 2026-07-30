@@ -5,8 +5,8 @@ import type { ZigrixPaths } from './paths.js';
 import { acquireAuditLock, appendAuditEventDedup, findAuditCommand, readAudit, rebuildTaskIndex } from './task-audit.js';
 import { cleanupStagedEvidence, finalizeEvidence, readAcceptedEvidence, stageEvidence, type EvidenceArtifact, type StagedEvidence } from './task-evidence-store.js';
 import {
-  auditPrincipal, isUnitId, TaskContractError, type AssignmentRecord, type AuditPrincipal, type CommandPrincipal,
-  type CommandReceipt, type CommitFailure, type CommitResult, type OrchestratorPrincipal, type OperationalRequest,
+  auditPrincipal, isUnitId, LEGACY_GENERATION_READONLY, resolveRuntimeGeneration, TaskContractError, type AssignmentRecord, type AuditPrincipal,
+  type BlockCause, type CommandPrincipal, type CommandReceipt, type CommitFailure, type CommitResult, type OrchestratorPrincipal, type OperationalRequest,
   type PendingCommit, type SubmissionRecord, type TaskAuditEvent, type TaskCommandName, type TaskErrorCode,
   type TaskMetadataV2, type TaskReviewPolicyInput, type TaskStatus, type WorkerPrincipal,
 } from './task-model.js';
@@ -15,21 +15,22 @@ import {
   normalizeLegacyV1, normalizeTaskReviewPolicy, readCommandReservation, readTaskMetadata, reserveCommandIdentity,
   strictCanonicalJsonData, updatePendingPhase, writeCreateSnapshotExclusive, type CommandReservation,
 } from './task-store.js';
-
 const BOOTSTRAP_CAPABILITY = Symbol('zigrix-bootstrap');
 const SYSTEM_CAPABILITY = Symbol('zigrix-system');
 const TOP_LEVEL_TRANSITIONS: Readonly<Record<'START' | 'BLOCK' | 'RESUME' | 'FINALIZE' | 'REPORT', Readonly<Record<string, TaskStatus>>>> = {
   START: { OPEN: 'IN_PROGRESS' }, BLOCK: { OPEN: 'BLOCKED', IN_PROGRESS: 'BLOCKED' }, RESUME: { BLOCKED: 'IN_PROGRESS' },
   FINALIZE: { IN_PROGRESS: 'DONE_PENDING_REPORT' }, REPORT: { DONE_PENDING_REPORT: 'REPORTED' },
 };
+const CREATE_RUNTIME_GENERATION = 'native-gateway';
 
 type CommandBase = { commandId: string; expectedRevision: number };
 export type CreateTaskInput = {
   commandId: string; taskId: string; title: string; description: string; scale?: string; requiredAgents?: string[];
   reviewPolicy?: TaskReviewPolicyInput; projectDir?: string; requestedBy?: string;
 };
-export type BindOrchestratorCommand = CommandBase & { operation: 'BIND_ORCHESTRATOR'; agentId: string; sessionKey: string; sessionId: string; eligibleAgentIds: string[] };
-export type TransitionCommand = CommandBase & { operation: 'START' | 'BLOCK' | 'RESUME'; reason?: string; requestId?: string };
+export type OnBehalfOfOrchestrator = { actor: 'supervisor'; reason: 'provider_auth' | 'provider_quota'; requestId: string };
+export type BindOrchestratorCommand = CommandBase & { operation: 'BIND_ORCHESTRATOR'; agentId: string; sessionKey: string; sessionId: string; eligibleAgentIds: string[]; on_behalf_of_orchestrator?: OnBehalfOfOrchestrator };
+export type TransitionCommand = CommandBase & { operation: 'START' | 'BLOCK' | 'RESUME'; reason?: string; requestId?: string; provider?: 'codex' | 'claude'; detail?: string; on_behalf_of_orchestrator?: OnBehalfOfOrchestrator };
 export type FinalizeCommand = CommandBase & { operation: 'FINALIZE'; qaAccepted: boolean; securityAccepted: boolean };
 export type ReportCommand = CommandBase & { operation: 'REPORT'; reportDigest: string };
 export type TopLevelCommand = TransitionCommand | FinalizeCommand | ReportCommand;
@@ -44,9 +45,9 @@ export type ExpireAssignmentCommand = CommandBase & { operation: 'EXPIRE_ASSIGNM
 export type ReassignWorkerCommand = CommandBase & { operation: 'REASSIGN_WORKER'; unitId: string; agentId: string; label: string; projectDir: string; promptDigest: string };
 export type RepairLegacyCommand = CommandBase & { operation: 'REPAIR_LEGACY'; patch: { title?: string; description?: string; requiredAgents?: string[] } };
 export type SnapshotCommand = BindOrchestratorCommand | TopLevelCommand | PrepareWorkerCommand | RegisterWorkerCommand | SubmitUnitCommand | DecideUnitCommand | ExpireAssignmentCommand | ReassignWorkerCommand | RepairLegacyCommand;
-export type BlockRequestInput = { commandId: string; taskId: string; reason: 'user_cancelled' | 'operator_blocked' };
+export type BlockRequestInput = { commandId: string; taskId: string; reason: BlockCause['code']; provider?: 'codex' | 'claude'; detail?: string };
 export type StaleDetectedInput = { commandId: string; taskId: string; reason: string; diagnostic: Record<string, unknown> };
-export type ResolveRequestCommand = CommandBase & { operation: 'ACK_BLOCK_REQUEST' | 'REJECT_BLOCK_REQUEST'; requestId: string; reason?: string };
+export type ResolveRequestCommand = CommandBase & { operation: 'ACK_BLOCK_REQUEST' | 'REJECT_BLOCK_REQUEST'; requestId: string; reason?: string; on_behalf_of_orchestrator?: OnBehalfOfOrchestrator };
 type OrchestratorUnitCommand =
   | PrepareWorkerCommand
   | RegisterWorkerCommand
@@ -95,12 +96,22 @@ function stringList(value: JsonObject, field: string): string[] {
   }
   return list as string[];
 }
+function optionalOnBehalfOfOrchestrator(value: JsonObject): void {
+  if (value.on_behalf_of_orchestrator === undefined) return;
+  const marker = normalizedObject(value.on_behalf_of_orchestrator, 'on_behalf_of_orchestrator');
+  closedPayload(marker, ['actor', 'reason', 'requestId'], 'on_behalf_of_orchestrator');
+  if (marker.actor !== 'supervisor' || (marker.reason !== 'provider_auth' && marker.reason !== 'provider_quota')) {
+    throw new TaskContractError('metadata_invalid', 'Invalid on_behalf_of_orchestrator');
+  }
+  requiredString(marker, 'requestId');
+}
+
 
 const COMMAND_FIELDS: Readonly<Record<SnapshotCommand['operation'], readonly string[]>> = {
-  BIND_ORCHESTRATOR: ['operation', 'commandId', 'expectedRevision', 'agentId', 'sessionKey', 'sessionId', 'eligibleAgentIds'],
+  BIND_ORCHESTRATOR: ['operation', 'commandId', 'expectedRevision', 'agentId', 'sessionKey', 'sessionId', 'eligibleAgentIds', 'on_behalf_of_orchestrator'],
   START: ['operation', 'commandId', 'expectedRevision', 'reason', 'requestId'],
-  BLOCK: ['operation', 'commandId', 'expectedRevision', 'reason', 'requestId'],
-  RESUME: ['operation', 'commandId', 'expectedRevision', 'reason', 'requestId'],
+  BLOCK: ['operation', 'commandId', 'expectedRevision', 'reason', 'requestId', 'provider', 'detail', 'on_behalf_of_orchestrator'],
+  RESUME: ['operation', 'commandId', 'expectedRevision', 'reason', 'requestId', 'on_behalf_of_orchestrator'],
   FINALIZE: ['operation', 'commandId', 'expectedRevision', 'qaAccepted', 'securityAccepted'],
   REPORT: ['operation', 'commandId', 'expectedRevision', 'reportDigest'],
   PREPARE_WORKER: ['operation', 'commandId', 'expectedRevision', 'unitId', 'title', 'owner', 'eligibleAgents', 'agentId', 'label', 'projectDir', 'promptDigest'],
@@ -120,19 +131,26 @@ function normalizeSnapshotCommand(raw: unknown): SnapshotCommand {
     throw new TaskContractError('metadata_invalid', 'Invalid command operation');
   }
   const operation = value.operation as SnapshotCommand['operation'];
+  if (value.on_behalf_of_orchestrator !== undefined &&
+      operation !== 'BLOCK' && operation !== 'BIND_ORCHESTRATOR' && operation !== 'RESUME') {
+    // Supervisor audit ownership is implemented by W1-A; command metadata only binds its authority.
+    throw new TaskContractError('metadata_invalid', 'on_behalf_of_orchestrator is only valid for BLOCK, BIND_ORCHESTRATOR, or RESUME');
+  }
   closedPayload(value, COMMAND_FIELDS[operation], `${operation} payload`);
   requiredString(value, 'commandId');
   safeInteger(value, 'expectedRevision', 0);
 
   if (operation === 'START' || operation === 'BLOCK' || operation === 'RESUME') {
     optionalString(value, 'reason'); optionalString(value, 'requestId');
+    if (operation === 'BLOCK') { optionalString(value, 'provider'); optionalString(value, 'detail'); }
+    if (operation === 'BLOCK' || operation === 'RESUME') optionalOnBehalfOfOrchestrator(value);
   } else if (operation === 'FINALIZE') {
     if (typeof value.qaAccepted !== 'boolean' || typeof value.securityAccepted !== 'boolean') {
       throw new TaskContractError('metadata_invalid', 'FINALIZE decisions must be boolean');
     }
   } else if (operation === 'BIND_ORCHESTRATOR') {
     for (const field of ['agentId', 'sessionKey', 'sessionId'] as const) requiredString(value, field);
-    stringList(value, 'eligibleAgentIds');
+    stringList(value, 'eligibleAgentIds'); optionalOnBehalfOfOrchestrator(value);
   } else if (operation === 'REPORT') {
     requiredString(value, 'reportDigest');
   } else if (operation === 'PREPARE_WORKER') {
@@ -188,11 +206,19 @@ function normalizeCreateTaskInput(raw: unknown): CreateTaskInput & { scale: stri
 }
 function normalizeBlockRequestInput(raw: unknown): BlockRequestInput {
   const value = normalizedObject(raw, 'BLOCK_REQUEST input');
-  closedPayload(value, ['commandId', 'taskId', 'reason'], 'BLOCK_REQUEST input');
+  closedPayload(value, ['commandId', 'taskId', 'reason', 'provider', 'detail'], 'BLOCK_REQUEST input');
   requiredString(value, 'commandId'); requiredString(value, 'taskId');
-  if (value.reason !== 'user_cancelled' && value.reason !== 'operator_blocked') {
-    throw new TaskContractError('invalid_request_reason', 'Block request reason must be user_cancelled or operator_blocked');
+  if (!['user_cancelled', 'operator_blocked', 'provider_auth', 'provider_quota'].includes(String(value.reason))) {
+    throw new TaskContractError('invalid_request_reason', 'Block request reason must be user_cancelled, operator_blocked, provider_auth, or provider_quota');
   }
+  if ((value.reason === 'provider_auth' || value.reason === 'provider_quota') &&
+      (value.provider !== 'codex' && value.provider !== 'claude')) {
+    throw new TaskContractError('invalid_request_reason', 'Provider block request requires codex or claude');
+  }
+  if ((value.reason === 'user_cancelled' || value.reason === 'operator_blocked') && value.provider !== undefined) {
+    throw new TaskContractError('invalid_request_reason', 'Non-provider block request cannot include provider');
+  }
+  optionalString(value, 'detail');
   return value as unknown as BlockRequestInput;
 }
 
@@ -209,12 +235,15 @@ function normalizeStaleDetectedInput(raw: unknown): StaleDetectedInput {
 
 function normalizeResolveRequestCommand(raw: unknown): ResolveRequestCommand {
   const value = normalizedObject(raw, 'request resolution command');
-  closedPayload(value, ['operation', 'commandId', 'expectedRevision', 'requestId', 'reason'], 'request resolution command');
+  closedPayload(value, ['operation', 'commandId', 'expectedRevision', 'requestId', 'reason', 'on_behalf_of_orchestrator'], 'request resolution command');
   if (value.operation !== 'ACK_BLOCK_REQUEST' && value.operation !== 'REJECT_BLOCK_REQUEST') {
     throw new TaskContractError('metadata_invalid', 'Invalid request resolution operation');
   }
+  if (value.operation === 'REJECT_BLOCK_REQUEST' && value.on_behalf_of_orchestrator !== undefined) {
+    throw new TaskContractError('metadata_invalid', 'on_behalf_of_orchestrator is forbidden for REJECT_BLOCK_REQUEST');
+  }
   requiredString(value, 'commandId'); safeInteger(value, 'expectedRevision', 0);
-  requiredString(value, 'requestId'); optionalString(value, 'reason');
+  requiredString(value, 'requestId'); optionalString(value, 'reason'); optionalOnBehalfOfOrchestrator(value);
   return value as unknown as ResolveRequestCommand;
 }
 
@@ -332,7 +361,7 @@ export function createTask(paths: ZigrixPaths, rawInput: CreateTaskInput): Commi
   let snapshot: TaskMetadataV2 | undefined;
   try {
     const input = normalizeCreateTaskInput(rawInput);
-    const payloadDigest = digestValue(input);
+    const payloadDigest = digestValue({ ...input, runtimeGeneration: CREATE_RUNTIME_GENERATION });
     const requested = reservationFor(input.taskId, 'CREATE_TASK', input.commandId, payloadDigest);
     createLock = acquireCreateLock(paths, input.commandId);
     taskLock = acquireTaskLock(paths, input.taskId, input.commandId);
@@ -349,6 +378,7 @@ export function createTask(paths: ZigrixPaths, rawInput: CreateTaskInput): Commi
       if (!recovered.ok) return recovered;
       existing = recovered.snapshot;
     }
+    if (existing) assertMutableGeneration(existing);
     if (existing?.lastReceipt?.commandId === input.commandId) {
       const identity = existing.lastReceipt;
       if (identity.taskId !== input.taskId || identity.operation !== 'CREATE_TASK' || identity.payloadDigest !== payloadDigest) {
@@ -378,9 +408,10 @@ export function createTask(paths: ZigrixPaths, rawInput: CreateTaskInput): Commi
 
     const at = now(); const receipt = receiptFor(input.taskId, 'CREATE_TASK', input.commandId, payloadDigest, 0, 0, at);
     snapshot = { schemaVersion: 2, revision: 0, taskId: input.taskId, title: input.title, description: input.description, scale: input.scale, status: 'OPEN',
-      createdAt: at, updatedAt: at, requiredAgents: [...input.requiredAgents], reviewPolicy: input.reviewPolicy, units: [], requests: [],
+      createdAt: at, updatedAt: at, requiredAgents: [...input.requiredAgents], reviewPolicy: input.reviewPolicy, units: [], requests: [], runtimeGeneration: CREATE_RUNTIME_GENERATION,
       ...(input.projectDir ? { projectDir: input.projectDir } : {}), ...(input.requestedBy ? { requestedBy: input.requestedBy } : {}), lastReceipt: receipt };
-    const event = makeEvent(input.taskId, 'CREATE_TASK', input.commandId, payloadDigest, 0, at, { kind: 'bootstrap' }, input as unknown as Record<string, unknown>);
+    const createPayload = { ...input, runtimeGeneration: CREATE_RUNTIME_GENERATION };
+    const event = makeEvent(input.taskId, 'CREATE_TASK', input.commandId, payloadDigest, 0, at, { kind: 'bootstrap' }, createPayload);
     snapshot.pendingCommit = { operation: 'CREATE_TASK', commandId: input.commandId, payloadDigest, revisionAfter: 0, phase: 'SNAPSHOT_WRITTEN', event, receipt };
 
     const global = acquireAuditLock(paths, input.commandId);
@@ -408,6 +439,49 @@ function activeAssignment(unit: TaskMetadataV2['units'][number]): AssignmentReco
 function assertExecutable(snapshot: TaskMetadataV2): void {
   if (snapshot.status === 'BLOCKED' || snapshot.status === 'DONE_PENDING_REPORT' || snapshot.status === 'REPORTED') throw new TaskContractError('task_not_executable', `Task is ${snapshot.status}`);
 }
+export function assertMutableGeneration(snapshot: TaskMetadataV2): void {
+  if (resolveRuntimeGeneration(snapshot) === 'legacy-openclaw') {
+    throw new TaskContractError(LEGACY_GENERATION_READONLY, 'Legacy OpenClaw task generation is read-only; inspect audit, evidence, and reports instead.');
+  }
+}
+
+function blockCauseFor(command: TransitionCommand, at: string): BlockCause {
+  const code = command.reason === 'user_cancelled' || command.reason === 'provider_auth' || command.reason === 'provider_quota'
+    ? command.reason : 'operator_blocked';
+  if ((code === 'provider_auth' || code === 'provider_quota') &&
+      (command.provider !== 'codex' && command.provider !== 'claude')) {
+    throw new TaskContractError('invalid_request_reason', 'Provider block requires codex or claude');
+  }
+  return { code, ...(command.provider ? { provider: command.provider } : {}), ...(command.detail ? { detail: command.detail } : {}),
+    observedAt: at, ...(command.requestId ? { requestId: command.requestId } : {}) };
+}
+function validateOnBehalfOfOrchestrator(paths: ZigrixPaths, snapshot: TaskMetadataV2, command: SnapshotCommand): void {
+  if (!('on_behalf_of_orchestrator' in command) || !command.on_behalf_of_orchestrator) return;
+  const marker = command.on_behalf_of_orchestrator;
+  const request = listOperationalRequests(paths, snapshot.taskId).find((item) => item.requestId === marker.requestId);
+  if (!request || request.kind !== 'BLOCK_REQUEST' ||
+      (request.reason !== 'provider_auth' && request.reason !== 'provider_quota')) {
+    throw new TaskContractError('metadata_invalid', 'on_behalf_of_orchestrator must reference a provider BLOCK_REQUEST');
+  }
+  if (marker.reason !== request.reason) {
+    throw new TaskContractError('metadata_invalid', 'on_behalf_of_orchestrator reason must match its BLOCK_REQUEST');
+  }
+  if (command.operation === 'BLOCK') {
+    if (command.requestId !== marker.requestId) {
+      throw new TaskContractError('metadata_invalid', 'BLOCK on_behalf_of_orchestrator requestId must match BLOCK requestId');
+    }
+    return;
+  }
+  if (command.operation === 'BIND_ORCHESTRATOR' || command.operation === 'RESUME') {
+    if (snapshot.blockCause?.code !== marker.reason || snapshot.blockCause.requestId !== marker.requestId) {
+      throw new TaskContractError('metadata_invalid', 'on_behalf_of_orchestrator must match the active provider block cause');
+    }
+    if (request.resolution !== 'ACKNOWLEDGED') {
+      throw new TaskContractError('metadata_invalid', 'on_behalf_of_orchestrator requires an acknowledged BLOCK_REQUEST');
+    }
+  }
+}
+
 
 function applySnapshotCommand(paths: ZigrixPaths, snapshot: TaskMetadataV2, command: SnapshotCommand, principal: CommandPrincipal, at: string, legacyBaseDigest?: string): { snapshot: TaskMetadataV2; evidence?: StagedEvidence; artifact?: EvidenceArtifact } {
   const next = structuredClone(snapshot); next.updatedAt = at;
@@ -429,7 +503,10 @@ function applySnapshotCommand(paths: ZigrixPaths, snapshot: TaskMetadataV2, comm
       readAcceptedEvidence(paths, next);
     }
     if (command.operation === 'REPORT' && !command.reportDigest) throw new TaskContractError('report_not_ready', 'A report digest is required');
-    next.status = target; return { snapshot: next };
+    next.status = target;
+    if (command.operation === 'BLOCK') next.blockCause = blockCauseFor(command, at);
+    if (command.operation === 'RESUME') delete next.blockCause;
+    return { snapshot: next };
   }
   if (command.operation === 'REPAIR_LEGACY') {
     const localUid = typeof process.getuid === 'function' ? process.getuid() : -1;
@@ -542,6 +619,7 @@ export function executeTaskCommand(paths: ZigrixPaths, taskId: string, rawComman
       if (!recovered.ok) return recovered;
       current = recovered.snapshot;
     }
+    assertMutableGeneration(current);
     if (current.lastReceipt?.commandId === command.commandId) {
       if (current.lastReceipt.taskId !== taskId || current.lastReceipt.operation !== command.operation || current.lastReceipt.payloadDigest !== requestedDigest) {
         return fail('command_id_collision', 'Command id has different task, operation, payload, or principal');
@@ -561,6 +639,7 @@ export function executeTaskCommand(paths: ZigrixPaths, taskId: string, rawComman
       }
     } finally { globalRead.release(); }
     if (current.revision !== command.expectedRevision) return fail('stale_revision', `Expected revision ${command.expectedRevision}, got ${current.revision}`);
+    validateOnBehalfOfOrchestrator(paths, current, command);
     const at = now(); const payloadDigest = requestedDigest; const applied = applySnapshotCommand(paths, current, command, principal, at, legacyBaseDigest); let next = applied.snapshot;
     if (applied.artifact) {
       staged = stageEvidence(paths, command.commandId, applied.artifact);
@@ -635,19 +714,28 @@ function appendOperationalEvent(paths: ZigrixPaths, taskId: string, operation: '
   }
 }
 
+export function requestProviderBlock(paths: ZigrixPaths, rawInput: Omit<BlockRequestInput, 'reason'> & { reason: 'provider_auth' | 'provider_quota' }): CommitResult {
+  return requestTaskBlock(paths, rawInput, { kind: 'system', capability: SYSTEM_CAPABILITY });
+}
 export function requestTaskBlock(paths: ZigrixPaths, rawInput: BlockRequestInput, principal = localOperatorPrincipal()): CommitResult {
-  if (principal.kind !== 'operator') return fail('operator_not_authorized', 'Block request requires local operator');
   let input: BlockRequestInput;
   try { input = normalizeBlockRequestInput(rawInput); }
   catch (error) { return commandError(error); }
+  if ((input.reason === 'provider_auth' || input.reason === 'provider_quota') ? principal.kind !== 'system' : principal.kind !== 'operator') {
+    return fail('operator_not_authorized', input.reason.startsWith('provider_') ? 'Provider block request requires system principal' : 'Block request requires local operator');
+  }
   const lock = acquireTaskLock(paths, input.taskId, input.commandId);
   try {
     let snapshot = readTaskMetadata(paths, input.taskId); if (!snapshot) return fail('task_not_found', `Task ${input.taskId} not found`);
     if (snapshot.pendingCommit) {
       const recovered = recoverPendingCommit(paths, snapshot); if (!recovered.ok) return recovered; snapshot = recovered.snapshot;
     }
+    assertMutableGeneration(snapshot);
     if (snapshot.status !== 'OPEN' && snapshot.status !== 'IN_PROGRESS') return fail('illegal_transition', `Block request is invalid from ${snapshot.status}`);
-    return appendOperationalEvent(paths, input.taskId, 'BLOCK_REQUEST', input.commandId, { requestId: eventId(input.commandId), reason: input.reason }, principal);
+    return appendOperationalEvent(paths, input.taskId, 'BLOCK_REQUEST', input.commandId,
+      { requestId: eventId(input.commandId), reason: input.reason, ...(input.provider ? { provider: input.provider } : {}), ...(input.detail ? { detail: input.detail } : {}) }, principal);
+  } catch (error) {
+    return commandError(error);
   } finally { lock.release(); }
 }
 
@@ -665,6 +753,7 @@ export function recordStaleDetection(paths: ZigrixPaths, rawInput: StaleDetected
     if (snapshot.pendingCommit) {
       const recovered = recoverPendingCommit(paths, snapshot); if (!recovered.ok) return recovered; snapshot = recovered.snapshot;
     }
+    assertMutableGeneration(snapshot);
     if (snapshot.status !== 'IN_PROGRESS') {
       return fail('stale_detection_invalid', 'Stale detection requires IN_PROGRESS and diagnostic facts');
     }
@@ -682,7 +771,10 @@ export function listOperationalRequests(paths: ZigrixPaths, taskId: string): Ope
     const events = readAudit(paths).events.filter((event) => event.taskId === taskId); const requests = new Map<string, OperationalRequest>();
     for (const event of events) {
       if (event.command === 'BLOCK_REQUEST' || event.command === 'STALE_DETECTED') {
-        const requestId = String(event.payload.requestId); requests.set(requestId, { requestId, kind: event.command, createdAt: event.at, reason: String(event.payload.reason), ...(event.payload.diagnostic && typeof event.payload.diagnostic === 'object' ? { diagnostic: event.payload.diagnostic as Record<string, unknown> } : {}) });
+        const requestId = String(event.payload.requestId); requests.set(requestId, { requestId, kind: event.command, createdAt: event.at, reason: String(event.payload.reason),
+          ...(event.payload.provider === 'codex' || event.payload.provider === 'claude' ? { provider: event.payload.provider } : {}),
+          ...(typeof event.payload.detail === 'string' ? { detail: event.payload.detail } : {}),
+          ...(event.payload.diagnostic && typeof event.payload.diagnostic === 'object' ? { diagnostic: event.payload.diagnostic as Record<string, unknown> } : {}) });
       } else if (event.command === 'ACK_BLOCK_REQUEST' || event.command === 'REJECT_BLOCK_REQUEST' || (event.command === 'BLOCK' && typeof event.payload.requestId === 'string')) {
         const request = requests.get(String(event.payload.requestId));
         if (request) Object.assign(request, { resolvedAt: event.at, resolution: event.command === 'REJECT_BLOCK_REQUEST' ? 'REJECTED' : 'ACKNOWLEDGED', resolutionCommandId: event.commandId });
@@ -697,12 +789,28 @@ export function resolveBlockRequest(paths: ZigrixPaths, taskId: string, rawComma
   try { command = normalizeResolveRequestCommand(rawCommand); }
   catch (error) { return commandError(error); }
   if (command.operation === 'ACK_BLOCK_REQUEST') {
-    const snapshot = readTaskMetadata(paths, taskId); if (!snapshot) return fail('task_not_found', `Task ${taskId} not found`);
-    const request = listOperationalRequests(paths, taskId).find((item) => item.requestId === command.requestId);
-    if (!request) return fail('request_not_found', `Request ${command.requestId} not found`);
+    const lock = acquireTaskLock(paths, taskId, command.commandId);
+    let request: OperationalRequest | undefined;
+    try {
+      let snapshot = readTaskMetadata(paths, taskId); if (!snapshot) return fail('task_not_found', `Task ${taskId} not found`);
+      if (snapshot.pendingCommit) {
+        const recovered = recoverPendingCommit(paths, snapshot); if (!recovered.ok) return recovered; snapshot = recovered.snapshot;
+      }
+      assertMutableGeneration(snapshot);
+      request = listOperationalRequests(paths, taskId).find((item) => item.requestId === command.requestId);
+      if (!request) return fail('request_not_found', `Request ${command.requestId} not found`);
+      if (command.on_behalf_of_orchestrator &&
+          (command.on_behalf_of_orchestrator.requestId !== request.requestId || command.on_behalf_of_orchestrator.reason !== request.reason)) {
+        return fail('metadata_invalid', 'ACK on_behalf_of_orchestrator must match the resolved provider BLOCK_REQUEST');
+      }
+    } catch (error) {
+      return commandError(error);
+    } finally { lock.release(); }
     return executeTaskCommand(paths, taskId, {
       operation: 'BLOCK', commandId: command.commandId, expectedRevision: command.expectedRevision,
-      reason: command.reason ?? request.reason, requestId: command.requestId,
+      reason: command.reason ?? request!.reason, requestId: command.requestId,
+      ...(request!.provider ? { provider: request!.provider } : {}), ...(request!.detail ? { detail: request!.detail } : {}),
+      ...(command.on_behalf_of_orchestrator ? { on_behalf_of_orchestrator: command.on_behalf_of_orchestrator } : {}),
     }, principal);
   }
 
@@ -715,6 +823,7 @@ export function resolveBlockRequest(paths: ZigrixPaths, taskId: string, rawComma
       if (!recovered.ok) return recovered;
       snapshot = recovered.snapshot;
     }
+    assertMutableGeneration(snapshot);
     const auditPayload = commandAuditPayload(taskId, command);
     const payloadDigest = commandPayloadDigest(auditPayload, principal);
     const requested = reservationFor(taskId, command.operation, command.commandId, payloadDigest);

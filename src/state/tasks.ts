@@ -19,14 +19,15 @@ import {
   type SnapshotCommand,
   type TopLevelCommand,
 } from './task-commands.js';
-import type {
-  CommandPrincipal,
-  CommitResult,
-  OrchestratorPrincipal,
-  TaskMetadataV2,
+import {
+  resolveRuntimeGeneration,
+  type CommandPrincipal,
+  type CommitResult,
+  type OrchestratorPrincipal,
+  type TaskMetadataV2,
 } from './task-model.js';
 import { TaskContractError } from './task-model.js';
-import { normalizeLegacyV1, readTaskMetadata } from './task-store.js';
+import { canonicalTaskId, normalizeLegacyV1, readTaskMetadata } from './task-store.js';
 import { appendEvent, loadEvents, nowIso } from './events.js';
 import { ensureBaseState, type ZigrixPaths } from './paths.js';
 
@@ -185,7 +186,12 @@ export function listTasks(paths: ZigrixPaths): ZigrixTask[] {
   const taskIds = new Set<string>();
   for (const name of fs.readdirSync(paths.tasksDir)) {
     const match = /^(.*?)(?:\.meta\.json|\.json)$/.exec(name);
-    if (match && TASK_ID_RE.test(match[1])) taskIds.add(match[1]);
+    if (!match) continue;
+    try {
+      taskIds.add(canonicalTaskId(match[1]));
+    } catch {
+      // Ignore unrelated or malformed files in the Task directory.
+    }
   }
   return [...taskIds].sort().map((taskId) => loadTask(paths, taskId)).filter((task): task is ZigrixTask => task !== null);
 }
@@ -301,7 +307,7 @@ function diagnoseTaskSessions(task: ZigrixTask, agentsStateDir?: string | null):
 
 function guidance(task: ZigrixTask, code: StaleReasonCode, hours: number, diagnoses: SessionDiagnosis[]): Pick<StaleTaskSummary, 'reason' | 'nextAction' | 'resumeHint' | 'reportLine'> {
   const agents = [...new Set(diagnoses.filter((item) => item.reason === code).map((item) => item.agentId))].join(', ') || 'unknown-agent';
-  if (code === 'session_dead') return { reason: code, nextAction: `respawn the deleted OpenClaw session for ${agents} and re-register it before resuming ${task.taskId}`, resumeHint: `start a fresh session for ${agents}, then register its exact session binding`, reportLine: `${task.taskId}: session_dead (${agents})` };
+  if (code === 'session_dead') return { reason: code, nextAction: `respawn the deleted provider session for ${agents} and re-register it before resuming ${task.taskId}`, resumeHint: `start a fresh session for ${agents}, then register its exact session binding`, reportLine: `${task.taskId}: session_dead (${agents})` };
   if (code === 'missing_session_mapping') return { reason: code, nextAction: `repair or re-register the missing session mapping for ${agents} before resuming ${task.taskId}`, resumeHint: 'register both session key and session id before continuing', reportLine: `${task.taskId}: missing_session_mapping (${agents})` };
   return { reason: code, nextAction: `inspect ${task.taskId} after ${hours}h of inactivity and let the bound orchestrator decide`, resumeHint: 'inspect audit, assignments, and evidence before issuing a transition command', reportLine: `${task.taskId}: stale_timeout (> ${hours}h)` };
 }
@@ -337,7 +343,13 @@ export function findStaleTasks(paths: ZigrixPaths, hours = 24, options: StalePol
 /** Records request-only stale detections. It never performs the BLOCK transition. */
 export function applyStalePolicy(paths: ZigrixPaths, hours = 24, reason = 'stale_timeout', options: StalePolicyOptions = {}): Record<string, unknown> {
   const staleTasks = findStaleTasks(paths, hours, { ...options, fallbackReason: reason });
-  const changed = staleTasks.map((summary) => {
+  const skipped = staleTasks.flatMap((summary) => {
+    const snapshot = loadSnapshot(paths, summary.taskId);
+    return snapshot && resolveRuntimeGeneration(snapshot) === 'legacy-openclaw'
+      ? [{ taskId: summary.taskId, reason: 'legacy_generation_readonly' }]
+      : [];
+  });
+  const changed = staleTasks.filter((summary) => !skipped.some((item) => item.taskId === summary.taskId)).map((summary) => {
     const commandId = crypto.createHash('sha256').update(`zigrix-stale-v1\0${summary.taskId}\0${summary.updatedAt}\0${summary.reason}\0${hours}`).digest('hex');
     const result = recordStaleDetection(paths, { commandId, taskId: summary.taskId, reason: summary.reason, diagnostic: {
       reasonCode: summary.reasonCode, reasons: summary.reasons, hoursThreshold: hours, timedOut: summary.timedOut,
@@ -345,7 +357,7 @@ export function applyStalePolicy(paths: ZigrixPaths, hours = 24, reason = 'stale
     } });
     return { taskId: summary.taskId, requestOnly: true, result };
   });
-  return { ok: changed.every((item) => item.result.ok), requestOnly: true, hours, requestedReason: reason, count: changed.length, changed };
+  return { ok: changed.every((item) => item.result.ok), requestOnly: true, hours, requestedReason: reason, count: changed.length, changed, skipped };
 }
 
 export function rebuildIndex(paths: ZigrixPaths): Record<string, unknown> {

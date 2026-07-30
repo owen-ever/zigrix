@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
+import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 
 import type { ZigrixPaths } from './paths.js';
@@ -228,6 +229,31 @@ function isCanonicalOwnerPrefix(text: string): boolean {
   if (result !== null) return result;
   const acquiredAt = isoTimestamp();
   if (acquiredAt !== 'complete') return acquiredAt === 'incomplete';
+  result = finish(requireLiteral(',"bootId":'));
+  if (result === null) {
+    const bootId = canonicalString();
+    if (bootId !== 'complete') return bootId === 'incomplete';
+    result = finish(requireLiteral(',"pidStartTime":'));
+    if (result === null) {
+      const pidStartTime = canonicalString();
+      if (pidStartTime !== 'complete') return pidStartTime === 'incomplete';
+    } else if (result === false) {
+      result = finish(requireLiteral('}'));
+      if (result !== null) return result;
+      return false;
+    }
+  } else if (result === false) {
+    result = finish(requireLiteral(',"pidStartTime":'));
+    if (result === null) {
+      const pidStartTime = canonicalString();
+      if (pidStartTime !== 'complete') return pidStartTime === 'incomplete';
+    } else if (result === false) {
+      result = finish(requireLiteral('}'));
+      if (result !== null) return result;
+      return false;
+    }
+  }
+
   result = finish(requireLiteral('}'));
   if (result !== null) return result;
   return false;
@@ -258,12 +284,39 @@ function lockOwnerState(lockPath: string): { state: string; ownerClass: LockOwne
   }
 }
 
-function validLockOwner(raw: Record<string, unknown> | undefined): raw is Record<string, unknown> & { host: string; pid: number; operationId: string } {
+function validLockOwner(raw: Record<string, unknown> | undefined): raw is Record<string, unknown> & { host: string; pid: number; operationId: string; bootId?: string; pidStartTime?: string } {
   return !!raw &&
-    !Object.keys(raw).some((key) => !['schemaVersion', 'host', 'pid', 'operationId', 'acquiredAt'].includes(key)) &&
+    !Object.keys(raw).some((key) => !['schemaVersion', 'host', 'pid', 'operationId', 'acquiredAt', 'bootId', 'pidStartTime'].includes(key)) &&
     raw.schemaVersion === 1 && typeof raw.host === 'string' && Number.isSafeInteger(raw.pid) && Number(raw.pid) > 0 &&
     typeof raw.operationId === 'string' && raw.operationId.length > 0 && typeof raw.acquiredAt === 'string' &&
-    Number.isFinite(Date.parse(raw.acquiredAt));
+    Number.isFinite(Date.parse(raw.acquiredAt)) &&
+    (raw.bootId === undefined || typeof raw.bootId === 'string' && raw.bootId.length > 0) &&
+    (raw.pidStartTime === undefined || typeof raw.pidStartTime === 'string' && raw.pidStartTime.length > 0);
+}
+
+export function readProcessIdentity(pid: number): { bootId?: string; pidStartTime?: string } {
+  const identity: { bootId?: string; pidStartTime?: string } = {};
+  if (process.platform === 'linux') {
+    try {
+      const bootId = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+      if (bootId) identity.bootId = bootId;
+    } catch { /* Process identity extensions are optional. */ }
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const closingParenthesis = stat.lastIndexOf(')');
+      const fields = closingParenthesis === -1 ? [] : stat.slice(closingParenthesis + 2).trim().split(/\s+/);
+      const startTicks = fields[19];
+      if (startTicks && /^[0-9]+$/.test(startTicks)) identity.pidStartTime = `linux-ticks:${startTicks}`;
+    } catch { /* Process identity extensions are optional. */ }
+    return identity;
+  }
+  if (process.platform === 'darwin') {
+    try {
+      const pidStartTime = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8' }).trim();
+      if (pidStartTime) identity.pidStartTime = pidStartTime;
+    } catch { /* Process identity extensions are optional. */ }
+  }
+  return identity;
 }
 
 function observeLock(lockPath: string): LockObservation | null {
@@ -285,6 +338,10 @@ function observeLock(lockPath: string): LockObservation | null {
     if (owner.owner.host === os.hostname()) {
       try {
         process.kill(owner.owner.pid, 0);
+        const identity = readProcessIdentity(owner.owner.pid);
+        reclaimable =
+          (owner.owner.bootId !== undefined && identity.bootId !== undefined && owner.owner.bootId !== identity.bootId) ||
+          (owner.owner.pidStartTime !== undefined && identity.pidStartTime !== undefined && owner.owner.pidStartTime !== identity.pidStartTime);
       } catch (error) {
         reclaimable = (error as NodeJS.ErrnoException).code === 'ESRCH';
       }
@@ -306,7 +363,15 @@ function initializeLockDirectory(lockPath: string, operationId: string): { path:
   try {
     const ownerFd = fs.openSync(path.join(initializedPath, 'owner.json'), 'wx', 0o600);
     try {
-      fs.writeFileSync(ownerFd, `${JSON.stringify({ schemaVersion: 1, host: os.hostname(), pid: process.pid, operationId, acquiredAt: new Date().toISOString() })}\n`);
+      const identity = readProcessIdentity(process.pid);
+      fs.writeFileSync(ownerFd, `${JSON.stringify({
+        schemaVersion: 1,
+        host: os.hostname(),
+        pid: process.pid,
+        operationId,
+        acquiredAt: new Date().toISOString(),
+        ...identity,
+      })}\n`);
       fs.fsyncSync(ownerFd);
     } finally {
       fs.closeSync(ownerFd);
@@ -683,7 +748,7 @@ export function validateTaskAuditEvent(raw: unknown, code: TaskErrorCode = 'meta
   timestamp(value.at, 'audit timestamp', code); const principal = validateAuditPrincipal(value.principal, code);
   const payload = record(strictCanonicalJsonData(value.payload, 'audit payload', code), 'audit payload', code);
   if (value.command === 'CREATE_TASK') {
-    closed(payload, ['commandId', 'taskId', 'title', 'description', 'scale', 'requiredAgents', 'reviewPolicy', 'projectDir', 'requestedBy'], 'CREATE_TASK payload', code);
+    closed(payload, ['commandId', 'taskId', 'title', 'description', 'scale', 'requiredAgents', 'reviewPolicy', 'projectDir', 'requestedBy', 'runtimeGeneration'], 'CREATE_TASK payload', code);
     for (const field of ['commandId', 'taskId', 'title', 'description', 'scale'] as const) stringValue(payload[field], `CREATE_TASK ${field}`, code);
     const requiredAgents = stringArray(payload.requiredAgents, 'CREATE_TASK requiredAgents', code);
     const reviewPolicy = normalizeTaskReviewPolicy(payload.reviewPolicy, requiredAgents, 'CREATE_TASK reviewPolicy', code);
@@ -692,13 +757,24 @@ export function validateTaskAuditEvent(raw: unknown, code: TaskErrorCode = 'meta
     }
     if (payload.projectDir !== undefined) stringValue(payload.projectDir, 'CREATE_TASK projectDir', code);
     if (payload.requestedBy !== undefined) stringValue(payload.requestedBy, 'CREATE_TASK requestedBy', code);
+    if (payload.runtimeGeneration !== undefined && payload.runtimeGeneration !== 'native-gateway') {
+      throw new TaskContractError(code, 'Invalid CREATE_TASK runtimeGeneration');
+    }
   }
   if (value.command === 'BLOCK_REQUEST') {
-    closed(payload, ['requestId', 'reason'], 'BLOCK_REQUEST payload', code);
+    closed(payload, ['requestId', 'reason', 'provider', 'detail'], 'BLOCK_REQUEST payload', code);
     stringValue(payload.requestId, 'BLOCK_REQUEST requestId', code);
-    if (payload.reason !== 'user_cancelled' && payload.reason !== 'operator_blocked') {
+    if (!['user_cancelled', 'operator_blocked', 'provider_auth', 'provider_quota'].includes(String(payload.reason))) {
       throw new TaskContractError(code, 'Invalid BLOCK_REQUEST reason');
     }
+    if ((payload.reason === 'provider_auth' || payload.reason === 'provider_quota') &&
+        (payload.provider !== 'codex' && payload.provider !== 'claude')) {
+      throw new TaskContractError(code, 'Provider BLOCK_REQUEST requires provider');
+    }
+    if ((payload.reason === 'user_cancelled' || payload.reason === 'operator_blocked') && payload.provider !== undefined) {
+      throw new TaskContractError(code, 'Non-provider BLOCK_REQUEST cannot contain provider');
+    }
+    if (payload.detail !== undefined) stringValue(payload.detail, 'BLOCK_REQUEST detail', code);
   }
   if (value.command === 'STALE_DETECTED') {
     closed(payload, ['requestId', 'reason', 'diagnostic'], 'STALE_DETECTED payload', code);
@@ -740,6 +816,7 @@ function parseV2(paths: ZigrixPaths, raw: unknown, expectedTaskId: string): Task
   closed(value, [
     'schemaVersion', 'revision', 'taskId', 'title', 'description', 'scale', 'status', 'createdAt', 'updatedAt',
     'requiredAgents', 'reviewPolicy', 'projectDir', 'requestedBy', 'orchestrator', 'units', 'requests', 'pendingCommit', 'lastReceipt', 'migration',
+    'blockCause', 'runtimeGeneration',
   ], 'metadata');
   if (value.schemaVersion !== 2) throw new TaskContractError('metadata_invalid', 'Unsupported metadata schema');
   const revision = integer(value.revision, 'revision');
@@ -755,6 +832,26 @@ function parseV2(paths: ZigrixPaths, raw: unknown, expectedTaskId: string): Task
   }
   if (value.projectDir !== undefined) stringValue(value.projectDir, 'projectDir');
   if (value.requestedBy !== undefined) stringValue(value.requestedBy, 'requestedBy');
+  if (value.runtimeGeneration !== undefined && value.runtimeGeneration !== 'legacy-openclaw' && value.runtimeGeneration !== 'native-gateway') {
+    throw new TaskContractError('metadata_invalid', 'Invalid runtimeGeneration');
+  }
+  if (value.blockCause !== undefined) {
+    const blockCause = record(value.blockCause, 'blockCause');
+    closed(blockCause, ['code', 'provider', 'detail', 'observedAt', 'requestId'], 'blockCause');
+    if (!['user_cancelled', 'operator_blocked', 'provider_auth', 'provider_quota'].includes(String(blockCause.code))) {
+      throw new TaskContractError('metadata_invalid', 'Invalid blockCause.code');
+    }
+    if ((blockCause.code === 'provider_auth' || blockCause.code === 'provider_quota') &&
+        (blockCause.provider !== 'codex' && blockCause.provider !== 'claude')) {
+      throw new TaskContractError('metadata_invalid', 'Provider blockCause requires provider');
+    }
+    if (blockCause.code !== 'provider_auth' && blockCause.code !== 'provider_quota' && blockCause.provider !== undefined) {
+      throw new TaskContractError('metadata_invalid', 'Non-provider blockCause cannot contain provider');
+    }
+    if (blockCause.detail !== undefined) stringValue(blockCause.detail, 'blockCause.detail');
+    timestamp(blockCause.observedAt, 'blockCause.observedAt');
+    if (blockCause.requestId !== undefined) stringValue(blockCause.requestId, 'blockCause.requestId');
+  }
 
   if (value.orchestrator !== undefined) {
     const binding = record(value.orchestrator, 'orchestrator');
@@ -1058,7 +1155,7 @@ export function normalizeLegacyObject(raw: Record<string, unknown>, taskId: stri
       qa: { required: legacyQaAgentId !== null, agentId: legacyQaAgentId },
       security: { required: false, agentIds: [] },
     },
-    units, requests: [],
+    units, requests: [], runtimeGeneration: 'legacy-openclaw',
     ...(typeof raw.projectDir === 'string' && raw.projectDir.length > 0 ? { projectDir: raw.projectDir } : {}),
     ...(typeof raw.requestedBy === 'string' && raw.requestedBy.length > 0 ? { requestedBy: raw.requestedBy } : {}),
     ...(hasCompleteBinding ? { orchestrator: { agentId: legacyAgent as string, sessionKey: legacySessionKey as string, sessionId: legacySessionId as string, bindingEpoch: 1, boundAt: createdAt } } : {}),

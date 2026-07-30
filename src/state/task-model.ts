@@ -64,9 +64,23 @@ export type TaskReviewPolicyInput = {
   security: { required: boolean; agentIds: string[] };
 };
 
+export type BlockCause = {
+  code: 'user_cancelled' | 'operator_blocked' | 'provider_auth' | 'provider_quota';
+  provider?: 'codex' | 'claude';
+  detail?: string;
+  observedAt: string;
+  requestId?: string;
+};
+export type RuntimeGeneration = 'legacy-openclaw' | 'native-gateway';
+export const LEGACY_GENERATION_READONLY = 'legacy_generation_readonly';
+
+export function resolveRuntimeGeneration(snapshot: Pick<TaskMetadataV2, 'runtimeGeneration'>): RuntimeGeneration {
+  return snapshot.runtimeGeneration ?? 'legacy-openclaw';
+}
+
 export type OperationalRequest = {
   requestId: string; kind: 'BLOCK_REQUEST' | 'STALE_DETECTED'; createdAt: string; reason: string;
-  diagnostic?: Record<string, unknown>; resolvedAt?: string; resolution?: 'ACKNOWLEDGED' | 'REJECTED';
+  provider?: 'codex' | 'claude'; detail?: string; diagnostic?: Record<string, unknown>; resolvedAt?: string; resolution?: 'ACKNOWLEDGED' | 'REJECTED';
   resolutionCommandId?: string;
 };
 
@@ -90,6 +104,7 @@ export type TaskMetadataV2 = {
   schemaVersion: 2; revision: number; taskId: string; title: string; description: string; scale: string;
   status: TaskStatus; createdAt: string; updatedAt: string; requiredAgents: string[]; reviewPolicy: TaskReviewPolicy;
   projectDir?: string; requestedBy?: string; orchestrator?: OrchestratorBinding; units: TaskUnit[];
+  blockCause?: BlockCause; runtimeGeneration?: RuntimeGeneration;
   requests: OperationalRequest[]; pendingCommit?: PendingCommit; lastReceipt?: CommandReceipt; migration?: MigrationReceipt;
 };
 
@@ -112,7 +127,7 @@ export type TaskErrorCode =
   | 'submission_not_current' | 'approval_exists' | 'assignment_inactive' | 'submission_collision'
   | 'assignment_not_expirable' | 'unit_decision_pending' | 'assignment_not_expired' | 'worker_ineligible'
   | 'repair_field_forbidden' | 'legacy_repair_invalid' | 'metadata_invalid' | 'audit_corrupt' | 'evidence_conflict'
-  | 'units_not_accepted' | 'report_not_ready';
+  | 'units_not_accepted' | 'report_not_ready' | typeof LEGACY_GENERATION_READONLY;
 
 export class TaskContractError extends Error {
   constructor(public readonly code: TaskErrorCode, message: string) { super(message); this.name = 'TaskContractError'; }

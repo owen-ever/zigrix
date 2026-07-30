@@ -16,7 +16,7 @@ const REQUEST_COMMANDS = new Set(['BLOCK_REQUEST', 'STALE_DETECTED', 'ACK_BLOCK_
 const OPERATIONAL_REQUEST_COMMANDS = new Set(['BLOCK_REQUEST', 'STALE_DETECTED']);
 const COMMIT_PHASES = new Set(['SNAPSHOT_WRITTEN', 'EVIDENCE_DURABLE', 'AUDIT_DURABLE', 'INDEX_DURABLE']);
 const CREATE_PAYLOAD_KEYS = [
-  'commandId', 'taskId', 'title', 'description', 'scale', 'requiredAgents', 'reviewPolicy', 'projectDir', 'requestedBy',
+  'commandId', 'taskId', 'title', 'description', 'scale', 'requiredAgents', 'reviewPolicy', 'projectDir', 'requestedBy', 'runtimeGeneration',
 ] as const;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -148,9 +148,16 @@ function verifyCreateAuditPayload(snapshot: TaskMetadataV2, event: TaskAuditEven
     : null;
   const projectDir = typeof payload.projectDir === 'string' && payload.projectDir ? payload.projectDir : undefined;
   const requestedBy = typeof payload.requestedBy === 'string' && payload.requestedBy ? payload.requestedBy : undefined;
+  const payloadGeneration = payload.runtimeGeneration;
+  if ((snapshot.runtimeGeneration === 'native-gateway' && payloadGeneration !== 'native-gateway') ||
+      (payloadGeneration === undefined && snapshot.runtimeGeneration !== undefined) ||
+      (payloadGeneration !== undefined && payloadGeneration !== snapshot.runtimeGeneration)) {
+    issues.push(`audit ${event.commandId} CREATE runtimeGeneration does not match its task snapshot`);
+  }
   if (Object.keys(payload).some((key) => !CREATE_PAYLOAD_KEYS.includes(key as typeof CREATE_PAYLOAD_KEYS[number])) ||
       typeof payload.title !== 'string' || typeof payload.description !== 'string' ||
       typeof payload.scale !== 'string' || requiredAgents === null ||
+      payloadGeneration !== undefined && payloadGeneration !== 'native-gateway' ||
       payload.title !== snapshot.title || payload.description !== snapshot.description ||
       payload.scale !== snapshot.scale || JSON.stringify(requiredAgents) !== JSON.stringify(snapshot.requiredAgents) ||
       projectDir !== snapshot.projectDir || requestedBy !== snapshot.requestedBy ||
@@ -390,8 +397,11 @@ function verifyAuditPrincipals(snapshot: TaskMetadataV2, events: TaskAuditEvent[
       continue;
     }
     if (event.command === 'BLOCK_REQUEST' || event.command === 'REPAIR_LEGACY') {
-      if (event.principal.kind !== 'operator') {
-        issues.push(`audit ${event.commandId} ${event.command} requires an operator principal`);
+      const providerRequest = event.command === 'BLOCK_REQUEST' &&
+        (event.payload.reason === 'provider_auth' || event.payload.reason === 'provider_quota');
+      if ((providerRequest && event.principal.kind !== 'system') ||
+          (!providerRequest && event.principal.kind !== 'operator')) {
+        issues.push(`audit ${event.commandId} ${event.command} requires ${providerRequest ? 'a system' : 'an operator'} principal`);
       }
       continue;
     }
@@ -462,6 +472,46 @@ function verifyRequestAudit(events: TaskAuditEvent[], issues: string[]): Operati
       request.resolution = event.command === 'REJECT_BLOCK_REQUEST' ? 'REJECTED' : 'ACKNOWLEDGED';
       request.resolvedAt = event.at;
       request.resolutionCommandId = event.commandId;
+    }
+  }
+  for (let index = 0; index < events.length; index += 1) {
+    const event = events[index]!;
+    const marker = event.payload.on_behalf_of_orchestrator;
+    if (marker === undefined) continue;
+    if (!['BLOCK', 'BIND_ORCHESTRATOR', 'RESUME'].includes(event.command)) {
+      issues.push(`audit ${event.commandId} on_behalf_of_orchestrator is not valid for ${event.command}`);
+      continue;
+    }
+    if (!isRecord(marker) || Object.keys(marker).length !== 3 || marker.actor !== 'supervisor' ||
+        (marker.reason !== 'provider_auth' && marker.reason !== 'provider_quota') ||
+        typeof marker.requestId !== 'string' || !marker.requestId) {
+      issues.push(`audit ${event.commandId} has an invalid on_behalf_of_orchestrator`);
+      continue;
+    }
+    const requestEvent = events.slice(0, index).find((candidate) =>
+      candidate.command === 'BLOCK_REQUEST' && candidate.payload.requestId === marker.requestId);
+    const request = requests.get(marker.requestId);
+    if (!requestEvent || !request || request.reason !== marker.reason ||
+        (request.reason !== 'provider_auth' && request.reason !== 'provider_quota')) {
+      issues.push(`audit ${event.commandId} on_behalf_of_orchestrator does not match a provider BLOCK_REQUEST`);
+      continue;
+    }
+    if (event.command === 'BLOCK') {
+      if (event.payload.requestId !== marker.requestId) {
+        issues.push(`audit ${event.commandId} BLOCK marker requestId does not match its resolved BLOCK_REQUEST`);
+      }
+    } else {
+      const activeBlock = events.slice(0, index).reduce<TaskAuditEvent | undefined>((active, candidate) => {
+        if (candidate.command === 'BLOCK') return candidate;
+        return candidate.command === 'RESUME' ? undefined : active;
+      }, undefined);
+      if (!activeBlock || activeBlock.payload.reason !== marker.reason || activeBlock.payload.requestId !== marker.requestId) {
+        issues.push(`audit ${event.commandId} on_behalf_of_orchestrator does not match the active provider block cause`);
+      }
+      const resolutionIndex = events.findIndex((candidate) => candidate.commandId === request.resolutionCommandId);
+      if (request.resolution !== 'ACKNOWLEDGED' || resolutionIndex < 0 || resolutionIndex >= index) {
+        issues.push(`audit ${event.commandId} on_behalf_of_orchestrator requires an acknowledged BLOCK_REQUEST`);
+      }
     }
   }
   return [...requests.values()];
