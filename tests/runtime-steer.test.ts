@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { assumeSteerDelivered, consumeSteer, dispatchSteer, resendSteer, StaleSteerLeaseError, StaleSteerTransitionError, SteerDeliveryHaltedError } from '../src/runtime/steer/dispatcher.js';
 import { appendSteerJournal, digestSteerIntent, readSteerJournal, steerIdFor, steerJournalPath } from '../src/runtime/steer/journal.js';
 import { projectSteerJournal, reconstructSteerProjection } from '../src/runtime/steer/projection.js';
@@ -212,38 +212,79 @@ describe('runtime steer journal', () => {
   });
   it('bounds control-character provider errors by their serialized JSON bytes', async () => {
     const baseDir = setup();
+    const reason = '\u0000'.repeat(Math.floor((32 * 1024) / 6) + 1);
     const rejected = await dispatchSteer(request(baseDir, async () => ({
       acknowledged: false as const,
-      reason: '\u0000'.repeat(32 * 1024),
+      reason,
     })));
     expect(rejected.phase).toBe('rejected');
+    expect(rejected.reason).toBe(reason.slice(0, -1));
     expect(Buffer.byteLength(JSON.stringify(rejected.reason), 'utf8')).toBeLessThanOrEqual(32 * 1024 + 2);
     expect(readSteerJournal(baseDir, 'room-a').at(-1)).toMatchObject({ phase: 'rejected', reason: rejected.reason });
   });
   it('bounds control-character provider exceptions by their serialized JSON bytes', async () => {
     const baseDir = setup();
+    const reason = '\u0000'.repeat(Math.floor((32 * 1024) / 6) + 1);
     const unknown = await dispatchSteer(request(baseDir, async () => {
-      throw new Error('\u0000'.repeat(32 * 1024));
+      throw new Error(reason);
     }));
     expect(unknown.phase).toBe('delivery_unknown');
+    expect(unknown.reason).toBe(reason.slice(0, -1));
     expect(Buffer.byteLength(JSON.stringify(unknown.reason), 'utf8')).toBeLessThanOrEqual(32 * 1024 + 2);
     expect(readSteerJournal(baseDir, 'room-a').at(-1)).toMatchObject({ phase: 'delivery_unknown', reason: unknown.reason });
   });
-  it('records acknowledged and consumed outcomes for concurrent consumed providers', async () => {
+  it('propagates a failed consumed append after acknowledging delivery', async () => {
     const baseDir = setup();
-    await Promise.all(Array.from({ length: 3 }, (_, index) => dispatchSteer(request(
-      baseDir,
-      async () => ({ acknowledged: true as const, consumed: true }),
-      { idempotencyKey: `consumed-${index}` },
-    ))));
-    const phases = readSteerJournal(baseDir, 'room-a').reduce<Record<string, string[]>>((bySteer, event) => {
-      (bySteer[event.steerId] ??= []).push(event.phase);
-      return bySteer;
-    }, {});
-    expect(Object.values(phases)).toEqual([
-      ['intent_durable', 'sending', 'acknowledged', 'consumed'],
-      ['intent_durable', 'sending', 'acknowledged', 'consumed'],
-      ['intent_durable', 'sending', 'acknowledged', 'consumed'],
+    const failure = new Error('injected consumed append failure');
+    const originalWrite = fs.writeFileSync;
+    let completionAppends = 0;
+    let restore = () => {};
+    const provider = async () => {
+      const write = vi.spyOn(fs, 'writeFileSync').mockImplementation(((...args: Parameters<typeof fs.writeFileSync>) => {
+        const serialized = String(args[1]);
+        if ((serialized.includes('"phase":"acknowledged"') || serialized.includes('"phase":"consumed"')) && ++completionAppends === 2) throw failure;
+        return originalWrite(...args);
+      }) as typeof fs.writeFileSync);
+      restore = () => write.mockRestore();
+      return { acknowledged: true as const, consumed: true };
+    };
+    try {
+      await expect(dispatchSteer(request(baseDir, provider))).rejects.toBe(failure);
+      expect(readSteerJournal(baseDir, 'room-a').map((row) => row.phase)).toEqual(['intent_durable', 'sending', 'acknowledged']);
+    } finally {
+      restore();
+    }
+  });
+  it('reserves acknowledged-plus-consumed capacity for concurrent providers', async () => {
+    const baseDir = setup();
+    const payload = { text: 'x'.repeat(25 * 1024) };
+    const settle: Array<() => void> = [];
+    let writes = 0;
+    const provider = async () => {
+      writes++;
+      return new Promise<{ acknowledged: true; consumed: true }>((resolve) => {
+        settle.push(() => resolve({ acknowledged: true, consumed: true }));
+      });
+    };
+
+    const first = dispatchSteer(request(baseDir, provider, { idempotencyKey: 'consumed-1', payload }));
+    const second = dispatchSteer(request(baseDir, provider, { idempotencyKey: 'consumed-2', payload }));
+    await expect(dispatchSteer(request(baseDir, provider, { idempotencyKey: 'consumed-3', payload }))).rejects.toThrow(/read limit/i);
+    expect(writes).toBe(2);
+    expect(readSteerJournal(baseDir, 'room-a').map((row) => [row.idempotencyKey, row.phase])).toEqual([
+      ['consumed-1', 'intent_durable'], ['consumed-1', 'sending'],
+      ['consumed-2', 'intent_durable'], ['consumed-2', 'sending'],
+    ]);
+
+    settle.shift()!();
+    settle.shift()!();
+    await expect(first).resolves.toMatchObject({ phase: 'acknowledged' });
+    await expect(second).resolves.toMatchObject({ phase: 'acknowledged' });
+    expect(readSteerJournal(baseDir, 'room-a').map((row) => [row.idempotencyKey, row.phase])).toEqual([
+      ['consumed-1', 'intent_durable'], ['consumed-1', 'sending'],
+      ['consumed-2', 'intent_durable'], ['consumed-2', 'sending'],
+      ['consumed-1', 'acknowledged'], ['consumed-1', 'consumed'],
+      ['consumed-2', 'acknowledged'], ['consumed-2', 'consumed'],
     ]);
   });
 });

@@ -152,30 +152,43 @@ describe('room.list summary', () => {
     createRoom(paths.baseDir, 'room-z', 'TASK-Z');
     fs.writeFileSync(path.join(paths.baseDir, 'rooms', 'room-z', 'events.jsonl'), Buffer.alloc(300 * 1024));
     const manifestPath = path.join(paths.baseDir, 'rooms', 'room-z', 'manifest.json');
+    const entries = fs.readdirSync(path.join(paths.baseDir, 'rooms'), { withFileTypes: true })
+      .sort((left, right) => left.name.localeCompare(right.name));
+    const directory = fs.opendirSync(path.join(paths.baseDir, 'rooms'), { bufferSize: 1 });
+    const readSync = vi.spyOn(directory, 'readSync').mockImplementation(() => entries.shift() ?? null);
+    const opendirSync = vi.spyOn(fs, 'opendirSync').mockReturnValue(directory);
     const readFileSync = vi.spyOn(fs, 'readFileSync');
 
-    const summary = readRoomSummary(paths, { limit: 1 });
+    try {
+      const summary = readRoomSummary(paths, { limit: 1 });
 
-    expect(summary).toMatchObject({ rows: [expect.objectContaining({ roomId: 'room-a' })], truncated: true });
-    expect(readFileSync.mock.calls.some(([filename]) => filename === manifestPath)).toBe(false);
-    readFileSync.mockRestore();
-  });
-  it('collects only the room-list scan budget before sorting candidates', () => {
-    const paths = setup();
-    for (const suffix of ['a', ...Array.from({ length: 64 }, (_, index) => `z-${String(index).padStart(2, '0')}`)]) {
-      createRoom(paths.baseDir, `room-${suffix}`, 'TASK-A');
+      expect(summary).toMatchObject({ rows: [expect.objectContaining({ roomId: 'room-a' })], truncated: true });
+      expect(readFileSync.mock.calls.some(([filename]) => filename === manifestPath)).toBe(false);
+    } finally {
+      readFileSync.mockRestore();
+      opendirSync.mockRestore();
+      readSync.mockRestore();
     }
-    const roomsDir = path.join(paths.baseDir, 'rooms');
-    const readdirSync = vi.spyOn(fs, 'readdirSync');
+  });
+  it('stops room-list discovery after the scan budget plus one entry', () => {
+    const paths = setup();
+    createRoom(paths.baseDir, 'room-a', 'TASK-A');
+    createRoom(paths.baseDir, 'room-z', 'TASK-A');
+    const entries = fs.readdirSync(path.join(paths.baseDir, 'rooms'), { withFileTypes: true })
+      .sort((left, right) => left.name.localeCompare(right.name));
+    const directory = fs.opendirSync(path.join(paths.baseDir, 'rooms'), { bufferSize: 1 });
+    const readSync = vi.spyOn(directory, 'readSync').mockImplementation(() => entries.shift() ?? null);
+    const opendirSync = vi.spyOn(fs, 'opendirSync').mockReturnValue(directory);
 
     try {
       expect(readRoomSummary(paths, { limit: 1 })).toMatchObject({
         rows: [expect.objectContaining({ roomId: 'room-a' })],
         truncated: true,
       });
-      expect(readdirSync.mock.calls.some(([directory]) => directory === roomsDir)).toBe(false);
+      expect(readSync).toHaveBeenCalledTimes(2);
     } finally {
-      readdirSync.mockRestore();
+      opendirSync.mockRestore();
+      readSync.mockRestore();
     }
   });
   it('marks rooms with logs beyond the summary read bound as unreadable', () => {

@@ -175,18 +175,21 @@ function graphReadiness(paths: ZigrixPaths): ReadinessCheck[] {
       let bounded = false;
       const directory = fs.opendirSync(roomsDir, { bufferSize: 1 });
       try {
-        for (let entry = directory.readSync(); entry !== null; entry = directory.readSync()) {
-          if (entry.isSymbolicLink()) throw new Error('unsafe');
-          if (!entry.isDirectory()) continue;
-          if (rooms.length >= GRAPH_MAX_ROOMS) {
+        for (let scanned = 0; scanned <= GRAPH_MAX_ROOMS; scanned += 1) {
+          const entry = directory.readSync();
+          if (entry === null) break;
+          if (scanned === GRAPH_MAX_ROOMS) {
             bounded = true;
-            continue;
+            break;
           }
-          rooms.push(entry);
+          if (entry.isSymbolicLink()) throw new Error('unsafe');
+          if (entry.isDirectory()) rooms.push(entry);
         }
       } finally {
         directory.closeSync();
       }
+      // Directory iteration is not ordered; validate a sorted bounded prefix rather
+      // than scanning to EOF for global lexical ordering.
       if (bounded) {
         checks.push(readinessCheck('room-manifests', 'warn', 'Room manifest check was bounded.', Date.now() - manifestsStart));
       } else {

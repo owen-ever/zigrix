@@ -386,33 +386,23 @@ function listRooms(
   // requests may inspect up to the fixed scan budget to find matching rows.
   const scanLimit = input.taskId === undefined ? input.limit : ROOM_SUMMARY_MAX_CANDIDATES;
   const candidates: Array<{ roomId: string; unsafe: boolean }> = [];
-  let largestCandidate = -1;
   let truncated = false;
   const directory = fs.opendirSync(roomsDir, { bufferSize: 1 });
   try {
-    for (let entry = directory.readSync(); entry !== null; entry = directory.readSync()) {
-      if (candidates.length < scanLimit) {
-        candidates.push({ roomId: entry.name, unsafe: !entry.isDirectory() || entry.isSymbolicLink() });
-        if (candidates.length === scanLimit) {
-          largestCandidate = candidates.reduce(
-            (largest, current, index) => current.roomId.localeCompare(candidates[largest]!.roomId) > 0 ? index : largest,
-            0,
-          );
-        }
-        continue;
+    for (let scanned = 0; scanned <= scanLimit; scanned += 1) {
+      const entry = directory.readSync();
+      if (entry === null) break;
+      if (scanned === scanLimit) {
+        truncated = true;
+        break;
       }
-      truncated = true;
-      if (entry.name.localeCompare(candidates[largestCandidate]!.roomId) < 0) {
-        candidates[largestCandidate] = { roomId: entry.name, unsafe: !entry.isDirectory() || entry.isSymbolicLink() };
-        largestCandidate = candidates.reduce(
-          (largest, current, index) => current.roomId.localeCompare(candidates[largest]!.roomId) > 0 ? index : largest,
-          0,
-        );
-      }
+      candidates.push({ roomId: entry.name, unsafe: !entry.isDirectory() || entry.isSymbolicLink() });
     }
   } finally {
     directory.closeSync();
   }
+  // Directory iteration is not ordered; sort the bounded prefix rather than scanning
+  // to EOF for global lexical selection, and signal when that prefix was truncated.
   const selected = candidates.sort((left, right) => left.roomId.localeCompare(right.roomId));
   const rows: RoomListRow[] = [];
   for (const candidate of selected) {

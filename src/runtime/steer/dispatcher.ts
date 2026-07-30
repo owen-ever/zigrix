@@ -26,9 +26,28 @@ function appendFromIntent(baseDir: string, intent: SteerJournalEvent, leaseEpoch
 }
 function sendingRequest(event: SteerJournalEvent) { return { roomId: event.roomId, steerId: event.steerId, transport: steerTransportForRecipient(event.recipient), kind: event.kind, payload: event.payload, ...(event.turnId === undefined ? {} : { turnId: event.turnId }), attempt: event.attempt!, attemptId: event.attemptId! }; }
 function boundedReason(reason: string): string {
-  let bounded = reason;
-  while (Buffer.byteLength(JSON.stringify(bounded), 'utf8') > STEER_REASON_MAXIMUM_BYTES + 2) bounded = bounded.slice(0, -1);
-  return bounded;
+  const maximumBytes = STEER_REASON_MAXIMUM_BYTES + 2;
+  let bytes = 2;
+  let end = 0;
+  while (end < reason.length) {
+    const code = reason.charCodeAt(end);
+    let width = 1;
+    let cost: number;
+    if (code === 0x22 || code === 0x5c || code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d) cost = 2;
+    else if (code <= 0x1f || (code >= 0xdc00 && code <= 0xdfff)) cost = 6;
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      if (end + 1 < reason.length && reason.charCodeAt(end + 1) >= 0xdc00 && reason.charCodeAt(end + 1) <= 0xdfff) {
+        width = 2;
+        cost = 4;
+      } else cost = 6;
+    } else if (code <= 0x7f) cost = 1;
+    else if (code <= 0x7ff) cost = 2;
+    else cost = 3;
+    if (bytes + cost > maximumBytes) break;
+    bytes += cost;
+    end += width;
+  }
+  return end === reason.length ? reason : reason.slice(0, end);
 }
 function complete(baseDir: string, request: SteerJournalEvent, actor: string, now: (() => Date) | undefined, phase: 'acknowledged' | 'rejected' | 'delivery_unknown', extra: Partial<SteerJournalEvent>, consumed = false): SteerJournalEvent {
   return withSteerRoomLock(baseDir, request.roomId, () => {
@@ -43,15 +62,16 @@ function complete(baseDir: string, request: SteerJournalEvent, actor: string, no
   });
 }
 async function deliver(input: { baseDir: string; provider: SteerProvider; actor: string; now?: () => Date }, sending: SteerJournalEvent): Promise<SteerJournalEvent> {
+  let result: RoomSteerProviderResult;
   try {
-    const result = await input.provider(sendingRequest(sending));
-    return result.acknowledged
-      ? complete(input.baseDir, sending, input.actor, input.now, 'acknowledged', { ackSource: 'provider_ack' }, result.consumed === true)
-      : complete(input.baseDir, sending, input.actor, input.now, 'rejected', { reason: boundedReason(result.reason ?? 'Provider rejected steer write') });
+    result = await input.provider(sendingRequest(sending));
   } catch (error) {
     if (error instanceof StaleSteerTransitionError || error instanceof StaleSteerLeaseError) throw error;
     return complete(input.baseDir, sending, input.actor, input.now, 'delivery_unknown', { reason: boundedReason(error instanceof Error ? error.message : 'Provider write outcome is unknown') });
   }
+  return result.acknowledged
+    ? complete(input.baseDir, sending, input.actor, input.now, 'acknowledged', { ackSource: 'provider_ack' }, result.consumed === true)
+    : complete(input.baseDir, sending, input.actor, input.now, 'rejected', { reason: boundedReason(result.reason ?? 'Provider rejected steer write') });
 }
 
 /** Durably create an intent and its exact provider write before calling the provider. */

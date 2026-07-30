@@ -170,6 +170,27 @@ describe('doctor readiness', () => {
     expect(check(report, 'room-manifests')).toMatchObject({ status: 'fail' });
     expect(report.graph.some((entry) => entry.id === 'room-manifests')).toBe(true);
   });
+  it('bounds room-manifest discovery after the room budget plus one entry', async () => {
+    const { paths, loaded } = createState();
+    const roomsDir = path.join(paths.baseDir, 'rooms');
+    fs.mkdirSync(roomsDir, { recursive: true });
+    for (let index = 0; index <= 100; index += 1) {
+      fs.mkdirSync(path.join(roomsDir, `room-${String(index).padStart(3, '0')}`));
+    }
+    const readSync = vi.spyOn(fs.Dir.prototype, 'readSync');
+
+    try {
+      const report = await gatherDoctor(loaded, paths);
+
+      expect(check(report, 'room-manifests')).toMatchObject({
+        status: 'warn',
+        reason: 'Room manifest check was bounded.',
+      });
+      expect(readSync).toHaveBeenCalledTimes(101);
+    } finally {
+      readSync.mockRestore();
+    }
+  });
 
   it('renders readiness sections without exposing the supervisor token', async () => {
     const { paths, loaded } = createState();
