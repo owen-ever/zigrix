@@ -51,7 +51,7 @@ describe('doctor and reset flows', () => {
       const loaded = loadConfig();
       const payload = await gatherDoctor(loaded, resolvePaths(loaded.config));
 
-      expect(payload.ok).toBe(false);
+      expect(payload.summary).toMatchObject({ ready: false });
       expect(payload).toMatchObject({
         providerRegistry: { configured: 2, runtimes: ['claude', 'codex'], supportedRuntimes: ['codex', 'claude'], ready: true },
         supervisor: { id: 'orch-native', eligible: true, presentInRegistry: true },

@@ -12,6 +12,7 @@ import { createRoomSessionRegistry } from '../src/runtime/rooms/registry.js';
 import { projectRoom } from '../src/runtime/rooms/projection.js';
 import { RoomScheduler } from '../src/runtime/scheduler.js';
 import { createSupervisorRecovery } from '../src/runtime/supervisor.js';
+import { repositoryDetails } from '../src/runtime/worktree.js';
 import type { WorkerAssignment, WorkerResult, WorkerSession } from '../src/runtime/types.js';
 import { listOperationalRequests } from '../src/state/task-commands.js';
 import { readRoomEvents } from '../src/state/room-events.js';
@@ -123,6 +124,44 @@ describe('runtime scenario C', () => {
     expect(listOperationalRequests(paths, failed.taskId).some((request) =>
       request.reason === reason && request.provider === 'codex' && request.resolvedAt === undefined,
     )).toBe(true);
+  });
+  it('resolves the configured repository default base ref through the real room-creation path', async () => {
+    const { paths, repo } = setup();
+    // A release branch that is deliberately NOT the caller's checked-out branch.
+    git(repo, ['checkout', '-q', '-b', 'release']);
+    fs.writeFileSync(path.join(repo, 'RELEASE.md'), 'release\n');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'release base']);
+    const releaseSha = git(repo, ['rev-parse', 'HEAD']);
+    git(repo, ['checkout', '-q', '-']);
+    expect(git(repo, ['rev-parse', 'HEAD'])).not.toBe(releaseSha);
+
+    const identity = repositoryDetails(repo).identity;
+    const result = await runScenarioC(paths, {
+      ...options(repo, () => new FakeAdapter()),
+      repositories: { [identity]: { defaultBaseRef: 'release' } },
+    }, { supervisor: { scheduler: new RoomScheduler(), sessions: createRoomSessionRegistry(), recovery: createSupervisorRecovery(paths) } });
+
+    expect(result.ok).toBe(true);
+    for (const room of result.rooms) {
+      expect(room.provenance?.baseSha).toBe(releaseSha);
+      const manifest = JSON.parse(fs.readFileSync(path.join(paths.baseDir, 'rooms', room.roomId, 'manifest.json'), 'utf8')) as { base: { sha: string; ref?: string } };
+      expect(manifest.base.sha).toBe(releaseSha);
+      expect(manifest.base.ref).toBe('release');
+    }
+  });
+
+  it('creates no room artifacts when the configured default base ref does not resolve', async () => {
+    const { paths, repo } = setup();
+    const identity = repositoryDetails(repo).identity;
+    const result = await runScenarioC(paths, {
+      ...options(repo, () => new FakeAdapter()),
+      repositories: { [identity]: { defaultBaseRef: 'no-such-ref' } },
+    }, { supervisor: { scheduler: new RoomScheduler(), sessions: createRoomSessionRegistry(), recovery: createSupervisorRecovery(paths) } });
+
+    expect(result.ok).toBe(false);
+    expect(result.rooms.every((room) => room.provenance === null)).toBe(true);
+    expect(fs.existsSync(path.join(paths.baseDir, 'rooms'))).toBe(false);
   });
   it('routes interrupt steering to the adapter interrupt transport rather than steer', async () => {
     const { paths, repo } = setup();

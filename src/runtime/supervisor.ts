@@ -12,7 +12,6 @@ import { executeTaskCommand, listOperationalRequests, recoverPendingCommit, requ
 import type { ZigrixPaths } from '../state/paths.js';
 import type { ProviderRecovery, SupervisorRecovery } from './types.js';
 import { projectRoom, type RoomProjection } from './rooms/projection.js';
-import { readRoomEvents } from '../state/room-events.js';
 import { createRoomSessionRegistry, type RoomSessionRegistry } from './rooms/registry.js';
 import { RoomScheduler } from './scheduler.js';
 import {
@@ -24,7 +23,7 @@ import {
 } from './steer/dispatcher.js';
 import { readSteerJournal } from './steer/journal.js';
 import { reconcileSteerJournal } from './steer/reconcile.js';
-import type { RoomListResult, RoomListRow, RoomListSession } from './ipc/protocol.js';
+import { ROOM_LIST_MAX_RESPONSE_BYTES, ROOM_LIST_MAX_ROW_BYTES, type RoomListResult, type RoomListRow, type RoomListSession } from './ipc/protocol.js';
 
 const TOKEN_BYTES = 32;
 export const DEFAULT_PER_ROOM_SESSIONS = 4;
@@ -250,16 +249,23 @@ function roomListDiagnostic(roomId: string, diagnostic: 'manifest_invalid' | 'ro
     diagnostic,
   };
 }
+function roomManifestDiagnostic(error: unknown): 'manifest_invalid' | 'room_read_failed' {
+  const message = error instanceof Error ? error.message : '';
+  return error instanceof SyntaxError || message.startsWith('Invalid room ')
+    ? 'manifest_invalid'
+    : 'room_read_failed';
+}
 
-function roomListSessions(sessions: RoomSessionRegistry, scheduler: RoomScheduler, roomId: string): RoomListSession[] {
+
+function roomListSessions(sessions: RoomSessionRegistry | undefined, scheduler: RoomScheduler | undefined, roomId: string): RoomListSession[] {
   const active: RoomListSession[] = [];
-  for (const recipient of sessions.recipients(roomId)) {
+  for (const recipient of sessions?.recipients(roomId) ?? []) {
     const provider = recipient.split(':', 1)[0];
     if (provider !== 'codex' && provider !== 'claude') continue;
     active.push({ recipient, provider, state: 'RUNNING' });
   }
   const scheduled: RoomListSession[] = [];
-  for (const session of scheduler.list(roomId)) {
+  for (const session of scheduler?.list(roomId) ?? []) {
     if (session.provider !== 'codex' && session.provider !== 'claude') continue;
     if (active.some((registered) => registered.recipient === session.id)) continue;
     scheduled.push({ recipient: session.id, provider: session.provider, state: session.state });
@@ -267,8 +273,72 @@ function roomListSessions(sessions: RoomSessionRegistry, scheduler: RoomSchedule
   return [...active, ...scheduled].sort((left, right) => left.recipient.localeCompare(right.recipient));
 }
 
-function roomListRow(paths: ZigrixPaths, sessions: RoomSessionRegistry, scheduler: RoomScheduler, manifest: RoomManifest): RoomListRow {
-  const events = readRoomEvents(paths.baseDir, manifest.roomId);
+type RoomEventSummary = {
+  phase: string;
+  timestamp: string;
+  payload: Record<string, unknown>;
+};
+
+function readRoomEventSummary(baseDir: string, roomId: string, taskId: string): RoomEventSummary[] {
+  const eventsFile = path.join(path.resolve(baseDir), 'rooms', roomId, 'events.jsonl');
+  let fd: number;
+  try {
+    fd = fs.openSync(eventsFile, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+  try {
+    if (!fs.fstatSync(fd).isFile()) throw new Error('Unsafe room event file');
+    const text = fs.readFileSync(fd, 'utf8');
+    const complete = text.lastIndexOf('\n');
+    if (complete < 0) return [];
+    const rows = text.slice(0, complete).split('\n');
+    return rows.map((line, index) => {
+      const value: unknown = JSON.parse(line);
+      if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid room event');
+      const event = value as Record<string, unknown>;
+      if (event.roomSchemaVersion !== 1 || event.operationalVersion !== 1 || event.recordType !== 'operational' ||
+          event.roomId !== roomId || event.taskId !== taskId || event.seq !== index + 1 ||
+          typeof event.event !== 'string' || typeof event.ts !== 'string' || !Number.isFinite(Date.parse(event.ts)) ||
+          !event.payload || typeof event.payload !== 'object' || Array.isArray(event.payload)) {
+        throw new Error('Invalid room event');
+      }
+      return { phase: event.event, timestamp: event.ts, payload: event.payload as Record<string, unknown> };
+    });
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function boundedText(value: string, maximum = 4_096): string {
+  const bytes = Buffer.from(value, 'utf8');
+  return bytes.length <= maximum ? value : bytes.subarray(0, maximum).toString('utf8');
+}
+
+function boundedRoomListRow(row: RoomListRow): RoomListRow {
+  return {
+    ...row,
+    roomId: boundedText(row.roomId),
+    taskId: row.taskId === null ? null : boundedText(row.taskId),
+    taskStatus: boundedText(row.taskStatus),
+    worktree: row.worktree && {
+      path: boundedText(row.worktree.path),
+      branch: boundedText(row.worktree.branch),
+      baseSha: boundedText(row.worktree.baseSha),
+    },
+    sessions: row.sessions.slice(0, 32).map((session) => ({
+      ...session,
+      recipient: boundedText(session.recipient, 512),
+    })),
+    blocked: row.blocked && { ...row.blocked, stage: boundedText(row.blocked.stage) },
+    lastPhase: row.lastPhase === null ? null : boundedText(row.lastPhase),
+    lastEventAt: row.lastEventAt === null ? null : boundedText(row.lastEventAt),
+  };
+}
+
+function roomListRow(paths: ZigrixPaths, sessions: RoomSessionRegistry | undefined, scheduler: RoomScheduler | undefined, manifest: RoomManifest): RoomListRow {
+  const events = readRoomEventSummary(paths.baseDir, manifest.roomId, manifest.taskId);
   const latest = events.at(-1);
   const latestBlocked = [...events].reverse().find((event) => event.phase === 'ROOM_BLOCKED');
   const reason = latestBlocked?.payload.reason;
@@ -280,7 +350,7 @@ function roomListRow(paths: ZigrixPaths, sessions: RoomSessionRegistry, schedule
     manifest.base?.sha
     ? { path: worktree.path, branch: worktree.branch, baseSha: manifest.base.sha }
     : null;
-  return {
+  const row = boundedRoomListRow({
     roomId: manifest.roomId,
     taskId: manifest.taskId,
     leaseEpoch: manifest.leaseEpoch,
@@ -295,26 +365,60 @@ function roomListRow(paths: ZigrixPaths, sessions: RoomSessionRegistry, schedule
       : null,
     lastPhase: latest?.phase ?? null,
     lastEventAt: latest?.timestamp ?? null,
-  };
+  });
+  if (Buffer.byteLength(JSON.stringify(row), 'utf8') > ROOM_LIST_MAX_ROW_BYTES) {
+    throw new Error('Room summary row exceeds its size limit');
+  }
+  return row;
 }
 
-function listRooms(paths: ZigrixPaths, sessions: RoomSessionRegistry, scheduler: RoomScheduler, input: ReturnType<typeof parseRoomList>): RoomListResult {
+function listRooms(
+  paths: ZigrixPaths,
+  sessions: RoomSessionRegistry | undefined,
+  scheduler: RoomScheduler | undefined,
+  input: ReturnType<typeof parseRoomList>,
+): RoomListResult {
+  const generatedAt = new Date().toISOString();
   const roomsDir = path.join(paths.baseDir, 'rooms');
-  if (!fs.existsSync(roomsDir)) return { generatedAt: new Date().toISOString(), rows: [], truncated: false };
-  const rows = fs.readdirSync(roomsDir, { withFileTypes: true })
+  if (!fs.existsSync(roomsDir)) return { generatedAt, rows: [], truncated: false };
+  const candidates = fs.readdirSync(roomsDir, { withFileTypes: true })
     .filter((entry) => entry.isDirectory() && !entry.isSymbolicLink())
-    .flatMap((entry): RoomListRow[] => {
+    .flatMap((entry): Array<{ roomId: string; manifest?: RoomManifest; diagnostic?: 'manifest_invalid' | 'room_read_failed' }> => {
       try {
         const manifest = readRoomManifest(paths.baseDir, entry.name);
-        if (!manifest) return input.taskId === undefined ? [roomListDiagnostic(entry.name, 'manifest_invalid')] : [];
+        if (!manifest) return input.taskId === undefined ? [{ roomId: entry.name, diagnostic: 'manifest_invalid' }] : [];
         if (input.taskId !== undefined && manifest.taskId !== input.taskId) return [];
-        return [roomListRow(paths, sessions, scheduler, manifest)];
-      } catch {
-        return input.taskId === undefined ? [roomListDiagnostic(entry.name, 'manifest_invalid')] : [];
+        return [{ roomId: entry.name, manifest }];
+      } catch (error) {
+        return input.taskId === undefined ? [{ roomId: entry.name, diagnostic: roomManifestDiagnostic(error) }] : [];
       }
     })
     .sort((left, right) => left.roomId.localeCompare(right.roomId));
-  return { generatedAt: new Date().toISOString(), rows: rows.slice(0, input.limit), truncated: rows.length > input.limit };
+  const selected = candidates.slice(0, input.limit);
+  let truncated = candidates.length > selected.length;
+  const rows: RoomListRow[] = [];
+  for (const candidate of selected) {
+    let row: RoomListRow;
+    try {
+      row = candidate.manifest
+        ? roomListRow(paths, sessions, scheduler, candidate.manifest)
+        : roomListDiagnostic(candidate.roomId, candidate.diagnostic!);
+    } catch {
+      row = roomListDiagnostic(candidate.roomId, 'room_read_failed');
+    }
+    const rowBytes = Buffer.byteLength(JSON.stringify(row), 'utf8');
+    const responseBytes = Buffer.byteLength(JSON.stringify({ generatedAt, rows: [...rows, row], truncated: true }), 'utf8');
+    if (rowBytes > ROOM_LIST_MAX_ROW_BYTES || responseBytes > ROOM_LIST_MAX_RESPONSE_BYTES) {
+      truncated = true;
+      continue;
+    }
+    rows.push(row);
+  }
+  return { generatedAt, rows, truncated };
+}
+
+export function readRoomSummary(paths: ZigrixPaths, input: { taskId?: string; limit?: number } = {}): RoomListResult {
+  return listRooms(paths, undefined, undefined, parseRoomList(input));
 }
 
 function parseRoomSteer(value: unknown): RoomSteerRequest {
@@ -497,6 +601,19 @@ function readToken(tokenPath: string): string {
     fs.closeSync(fd);
   }
 }
+function readProbeToken(tokenPath: string): string {
+  const fd = fs.openSync(tokenPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw new Error(`Supervisor token is unsafe: ${tokenPath}`);
+    const token = fs.readFileSync(fd, 'utf8').trim();
+    if (!/^[a-f0-9]{64}$/.test(token)) throw new Error(`Supervisor token is invalid: ${tokenPath}`);
+    return token;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 
 function ensureToken(tokenPath: string): string {
   const token = crypto.randomBytes(TOKEN_BYTES).toString('hex');
@@ -713,21 +830,25 @@ export async function probeSupervisor(paths: ZigrixPaths, timeoutMs = 500): Prom
     return { reachable: false, attached: false, capabilities: [], reason: 'unreachable' };
   }
 
+  const deadline = Date.now() + timeoutMs;
   try {
-    const attached = await Promise.race([
-      attachIfRunning(socketPath, tokenPath, readToken(tokenPath)),
-      new Promise<undefined>((resolve) => setTimeout(resolve, timeoutMs)),
-    ]);
-    return attached
-      ? { reachable: true, attached: true, capabilities: ['ping'] }
-      : { reachable: false, attached: false, capabilities: [], reason: 'unreachable' };
+    const token = readProbeToken(tokenPath);
+    await authenticateSupervisorIpc(socketPath, token);
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return { reachable: false, attached: false, capabilities: [], reason: 'unreachable' };
+    const ping = await callSupervisorIpc(socketPath, token, 'ping', undefined, remaining);
+    if (!ping || typeof ping !== 'object' || Array.isArray(ping) ||
+        Object.keys(ping).some((key) => key !== 'status') || (ping as { status?: unknown }).status !== 'ok') {
+      return { reachable: false, attached: false, capabilities: [], reason: 'unhealthy' };
+    }
+    return { reachable: true, attached: true, capabilities: ['ping'] };
   } catch (error) {
-    const message = error instanceof Error ? error.message : '';
+    const code = error instanceof Error && 'code' in error ? String(error.code) : '';
     return {
       reachable: false,
       attached: false,
       capabilities: [],
-      reason: message === 'Supervisor token mismatch' ? 'unauthorized' : 'unhealthy',
+      reason: code === 'unauthorized' ? 'unauthorized' : 'unhealthy',
     };
   }
 }

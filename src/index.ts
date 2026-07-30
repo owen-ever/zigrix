@@ -44,7 +44,7 @@ import { listRules, renderTemplate, validateRules, type TemplateKind } from './r
 import { runWorkflow, summarizeRun } from './runner/run.js';
 import { loadRunRecord } from './runner/store.js';
 import { readRoomEvents } from './state/room-events.js';
-import { startOrAttachSupervisor } from './runtime/supervisor.js';
+import { probeSupervisor, readRoomSummary, startOrAttachSupervisor } from './runtime/supervisor.js';
 import { runScenarioC } from './runtime/scenario.js';
 import { ensureBaseState, resolvePaths } from './state/paths.js';
 import {
@@ -1902,6 +1902,7 @@ runtime
         workerPrompt: options.prompt,
         repoPath: path.resolve(options.repo),
         providers: parseScenarioProviders(options.providers),
+        repositories: loaded.config.repositories,
         codex: { command: options.codexBin, timeoutMs },
         claude: { command: options.claudeBin, timeoutMs },
       }, { supervisor });
@@ -1935,26 +1936,33 @@ runtime
   .option('--json')
   .action(async (options) => {
     const loaded = loadRuntime();
-    const supervisor = await startOrAttachSupervisor(loaded.paths);
-    try {
-      const limit = parseIntegerOption(options.limit, '--limit', 1, 1000);
-      const summary = await supervisor.listRooms({
-        ...(options.taskId === undefined ? {} : { taskId: options.taskId }),
-        limit,
-      });
-      if (options.json) {
-        writeHighLevelResult(summary as unknown as Record<string, unknown>);
-        return;
+    const limit = parseIntegerOption(options.limit, '--limit', 1, 1000);
+    const request = { ...(options.taskId === undefined ? {} : { taskId: options.taskId }), limit };
+    // Listing rooms is a diagnostic read: attach to a running supervisor when one exists,
+    // otherwise read durable state directly. Never elect a leader, which would adopt rooms
+    // and bump every manifest lease as a side effect of a read-only command.
+    const probe = await probeSupervisor(loaded.paths);
+    let summary;
+    if (probe.reachable) {
+      const supervisor = await startOrAttachSupervisor(loaded.paths);
+      try {
+        summary = await supervisor.listRooms(request);
+      } finally {
+        await supervisor.close();
       }
-      for (const row of summary.rows) {
-        const worktree = row.worktree ? `${row.worktree.branch} @ ${row.worktree.baseSha.slice(0, 12)}` : '-';
-        const blocked = row.blocked ? ` BLOCKED(${row.blocked.reason} at ${row.blocked.stage})` : '';
-        console.log(`${row.roomId}\t${row.taskId}\t${row.taskStatus}\tlease=${row.leaseEpoch}\tsessions=${row.sessions.length}\t${worktree}${blocked}`);
-      }
-      if (summary.truncated) process.stderr.write(`truncated at ${limit} rows\n`);
-    } finally {
-      await supervisor.close();
+    } else {
+      summary = readRoomSummary(loaded.paths, request);
     }
+    if (options.json) {
+      writeHighLevelResult(summary as unknown as Record<string, unknown>);
+      return;
+    }
+    for (const row of summary.rows) {
+      const worktree = row.worktree ? `${row.worktree.branch} @ ${row.worktree.baseSha.slice(0, 12)}` : '-';
+      const blocked = row.blocked ? ` BLOCKED(${row.blocked.reason} at ${row.blocked.stage})` : '';
+      console.log(`${row.roomId}\t${row.taskId}\t${row.taskStatus}\tlease=${row.leaseEpoch}\tsessions=${row.sessions.length}\t${worktree}${blocked}`);
+    }
+    if (summary.truncated) process.stderr.write(`truncated at ${limit} rows\n`);
   });
 // ─── run / inspect ──────────────────────────────────────────────────────────
 

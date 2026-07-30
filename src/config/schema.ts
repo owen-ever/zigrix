@@ -308,7 +308,14 @@ export const zigrixConfigJsonSchema = {
         '^[a-fA-F0-9]{64}$': {
           type: 'object',
           properties: {
-            defaultBaseRef: { type: 'string', minLength: 1, maxLength: 255 },
+            defaultBaseRef: {
+              type: 'string',
+              minLength: 1,
+              maxLength: 255,
+              // Mirrors gitRefSchema: no leading/trailing slash, no ".." "@{" or "//",
+              // no control characters, no space ~ ^ : ? * [ or backslash, no ".lock" component.
+              pattern: '^(?!/)(?!.*//)(?!.*\\.\\.)(?!.*@\\{)(?!.*[ ~^:?*\\[\\\\])(?!.*\\.lock(?:/|$))[^\\u0000-\\u001f\\u007f]+(?<!/)$',
+            },
           },
           additionalProperties: false,
         },

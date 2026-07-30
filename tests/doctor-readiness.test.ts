@@ -1,13 +1,15 @@
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import process from 'node:process';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { buildDefaultConfig } from '../src/config/defaults.js';
 import { loadConfig } from '../src/config/load.js';
-import { gatherDoctor } from '../src/doctor.js';
+import { gatherDoctor, gatherDoctorFailure, renderDoctorText } from '../src/doctor.js';
 import { startOrAttachSupervisor } from '../src/runtime/supervisor.js';
 import { resolvePaths, type ZigrixPaths } from '../src/state/paths.js';
 
@@ -95,5 +97,72 @@ describe('doctor readiness', () => {
     expect(check(report, 'room-manifests')).toMatchObject({ status: 'fail' });
     expect(report.static.every((entry) => entry.status !== 'fail')).toBe(true);
     expect(check(report, 'supervisor-probe')).toMatchObject({ status: 'fail' });
+  });
+  it('renders readiness sections without exposing the supervisor token', async () => {
+    const { paths, loaded } = createState();
+    const supervisor = await startOrAttachSupervisor(paths);
+    const token = fs.readFileSync(supervisor.tokenPath, 'utf8').trim();
+    try {
+      const text = renderDoctorText(await gatherDoctor(loaded, paths));
+
+      expect(text).toContain('Static readiness:');
+      expect(text).toMatch(/- node: (ok|warn|fail) — /);
+      expect(text).toContain('Live readiness:');
+      expect(text).toMatch(/- supervisor-probe: (ok|warn|fail) — /);
+      expect(text).toContain('Graph readiness:');
+      expect(text).toMatch(/- task-index: (ok|warn|fail) — /);
+      expect(text).not.toContain(token);
+    } finally {
+      await supervisor.close();
+    }
+  });
+
+  it('uses a stable readiness envelope when configuration loading fails', () => {
+    const report = gatherDoctorFailure(new Error('invalid config'));
+
+    // No top-level `ok`: that key marks a failed command and would change doctor's exit code.
+    expect(report).not.toHaveProperty('ok');
+    expect(report.summary).toMatchObject({ ready: false });
+    expect(report.static).toEqual([expect.objectContaining({ id: 'config', status: 'fail' })]);
+    expect(report.live).toEqual([expect.objectContaining({ reason: expect.stringContaining('Not evaluated') })]);
+    expect(report.graph).toEqual([expect.objectContaining({ reason: expect.stringContaining('Not evaluated') })]);
+  });
+
+  it('keeps the built CLI doctor at exit 0 even when readiness fails', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zigrix-doctor-exit-'));
+    temporaryRoots.push(home);
+
+    // Unready runtime: no config, no state. Doctor must still report, not fail the command.
+    const result = spawnSync(process.execPath, ['--import', 'tsx', 'src/index.ts', 'doctor', '--json'], {
+      cwd: process.cwd(), encoding: 'utf8', timeout: 120_000, env: { ...process.env, HOME: home, ZIGRIX_HOME: home },
+    });
+
+    expect(result.status).toBe(0);
+    const report = JSON.parse(result.stdout) as { summary: { ready: boolean }; static: unknown[]; live: unknown[]; graph: unknown[] };
+    expect(report.summary.ready).toBe(false);
+    expect(report.static.length).toBeGreaterThan(0);
+    expect(report.live.length).toBeGreaterThan(0);
+    expect(report.graph.length).toBeGreaterThan(0);
+  });
+
+  it('keeps doctor exit codes unchanged for successful and failed configuration loads', () => {
+    const { root } = createState();
+    const success = spawnSync(process.execPath, ['--import', 'tsx', 'src/index.ts', 'doctor'], {
+      cwd: process.cwd(),
+      encoding: 'utf8',
+      env: { ...process.env, HOME: root },
+      timeout: 10_000,
+    });
+
+    fs.writeFileSync(path.join(root, '.zigrix', 'zigrix.config.json'), '{invalid');
+    const failure = spawnSync(process.execPath, ['--import', 'tsx', 'src/index.ts', 'doctor'], {
+      cwd: process.cwd(),
+      encoding: 'utf8',
+      env: { ...process.env, HOME: root },
+      timeout: 10_000,
+    });
+
+    expect(success.status).toBe(0);
+    expect(failure.status).toBe(0);
   });
 });

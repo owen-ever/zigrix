@@ -51,6 +51,63 @@ export class SupervisorClientError extends Error {
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
+function isTimestamp(value: unknown): value is string {
+  return typeof value === 'string' && Number.isFinite(Date.parse(value));
+}
+
+function hasOnlyKeys(value: Record<string, unknown>, allowed: readonly string[]): boolean {
+  return Object.keys(value).every((key) => allowed.includes(key));
+}
+
+function parseRoomListRow(value: unknown): NativeRoomListRow | null {
+  if (!isRecord(value) || !hasOnlyKeys(value, [
+    'roomId', 'taskId', 'leaseEpoch', 'eventCount', 'steerCount', 'taskStatus', 'worktree',
+    'sessions', 'blocked', 'lastPhase', 'lastEventAt', 'diagnostic',
+  ]) ||
+      typeof value.roomId !== 'string' ||
+      (value.taskId !== null && typeof value.taskId !== 'string') ||
+      (value.leaseEpoch !== null && (typeof value.leaseEpoch !== 'number' || !Number.isFinite(value.leaseEpoch))) ||
+      typeof value.eventCount !== 'number' || !Number.isFinite(value.eventCount) ||
+      typeof value.steerCount !== 'number' || !Number.isFinite(value.steerCount) ||
+      typeof value.taskStatus !== 'string' ||
+      (value.lastPhase !== null && typeof value.lastPhase !== 'string') ||
+      (value.lastEventAt !== null && !isTimestamp(value.lastEventAt)) ||
+      (value.diagnostic !== undefined && value.diagnostic !== 'manifest_invalid' && value.diagnostic !== 'room_read_failed') ||
+      !Array.isArray(value.sessions)) {
+    return null;
+  }
+
+  if (value.worktree !== null &&
+      (!isRecord(value.worktree) ||
+        !hasOnlyKeys(value.worktree, ['path', 'branch', 'baseSha']) ||
+        typeof value.worktree.path !== 'string' ||
+        typeof value.worktree.branch !== 'string' ||
+        typeof value.worktree.baseSha !== 'string')) {
+    return null;
+  }
+
+  if (value.blocked !== null &&
+      (!isRecord(value.blocked) ||
+        !hasOnlyKeys(value.blocked, ['reason', 'stage', 'provider']) ||
+        (value.blocked.reason !== 'provider_auth' && value.blocked.reason !== 'provider_quota') ||
+        typeof value.blocked.stage !== 'string' ||
+        (value.blocked.provider !== 'codex' && value.blocked.provider !== 'claude'))) {
+    return null;
+  }
+
+  for (const session of value.sessions) {
+    if (!isRecord(session) ||
+        !hasOnlyKeys(session, ['recipient', 'provider', 'state']) ||
+        typeof session.recipient !== 'string' ||
+        (session.provider !== 'codex' && session.provider !== 'claude') ||
+        (session.state !== 'QUEUED' && session.state !== 'RUNNING' &&
+          session.state !== 'BLOCKED' && session.state !== 'COMPLETED')) {
+      return null;
+    }
+  }
+
+  return value as NativeRoomListRow;
+}
 
 function supervisorCredentials(): { socketPath: string; token: string } {
   const socketPath = process.env.ZIGRIX_SUPERVISOR_SOCKET;
@@ -178,11 +235,19 @@ export const supervisorClient = {
   async listRoomsSummary(input: { taskId?: string; limit?: number } = {}): Promise<NativeRoomListResult> {
     const result = await callAuthenticatedSupervisor('room.list', input);
     if (!isRecord(result) ||
-        Object.keys(result).some((key) => !['generatedAt', 'rows', 'truncated'].includes(key)) ||
-        typeof result.generatedAt !== 'string' || !Array.isArray(result.rows) || typeof result.truncated !== 'boolean') {
+        !hasOnlyKeys(result, ['generatedAt', 'rows', 'truncated']) ||
+        !isTimestamp(result.generatedAt) || !Array.isArray(result.rows) || typeof result.truncated !== 'boolean') {
       throw new SupervisorClientError('protocol', 'Native supervisor room.list response is invalid');
     }
-    return result as NativeRoomListResult;
+    const rows: NativeRoomListRow[] = [];
+    for (const value of result.rows) {
+      const row = parseRoomListRow(value);
+      if (!row) {
+        throw new SupervisorClientError('protocol', 'Native supervisor room.list response is invalid');
+      }
+      rows.push(row);
+    }
+    return { generatedAt: result.generatedAt, rows, truncated: result.truncated };
   },
   async listRooms(input: { taskId: string }): Promise<NativeRoomListRow[]> {
     return (await this.listRoomsSummary(input)).rows;

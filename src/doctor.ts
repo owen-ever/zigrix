@@ -24,7 +24,9 @@ export type ReadinessCheck = {
 };
 
 export type ReadinessReport = {
-  ok: boolean;
+  // No top-level `ok`: in this CLI `ok === false` marks a FAILED command and maps to a
+  // nonzero exit code. Doctor reports unreadiness with exit 0, so readiness lives in
+  // `summary.ready` and the per-check statuses.
   static: ReadinessCheck[];
   live: ReadinessCheck[];
   graph: ReadinessCheck[];
@@ -243,16 +245,30 @@ export async function gatherDoctor(loaded: LoadedConfig, paths: ZigrixPaths): Pr
   const probeStartedAt = Date.now();
   const liveChecks = liveReadiness(await probeSupervisor(paths), Date.now() - probeStartedAt);
   const graphChecks = graphReadiness(paths);
-  const ok = [...staticChecks, ...liveChecks, ...graphChecks].every((check) => check.status === 'ok');
+  const ready = [...staticChecks, ...liveChecks, ...graphChecks].every((check) => check.status === 'ok');
   // CLI exit-code changes are a deliberate breaking decision deferred to CLI wiring.
-  return { ...payload, ok, static: staticChecks, live: liveChecks, graph: graphChecks, summary: { ready: ok, warnings } };
+  return { ...payload, static: staticChecks, live: liveChecks, graph: graphChecks, summary: { ready, warnings } };
 }
 
-export function gatherDoctorFailure(error: unknown, options?: { configPath?: string }): Record<string, unknown> {
+export function gatherDoctorFailure(error: unknown, options?: { configPath?: string }): Record<string, unknown> & ReadinessReport {
   const configPath = options?.configPath ?? resolveCanonicalConfigPath();
   const payload = buildBasePayload({ configPath, baseDir: resolveCanonicalConfigHome() });
   const message = error instanceof Error ? error.message : String(error);
-  return { ...payload, configConsistency: { ok: false, issues: [`Config load failed: ${message}`], warnings: [], missingStandardScales: [...STANDARD_SCALES], orchestrator: { id: 'unknown', eligible: false, presentInRegistry: false, enabled: false, participantMode: false }, scaleCoverage: {} }, summary: { ready: false, warnings: [`Config load failed: ${message}`] } };
+  const staticChecks = [readinessCheck('config', 'fail', 'Configuration could not be loaded.')];
+  const liveChecks = [readinessCheck('supervisor-probe', 'warn', 'Not evaluated because configuration could not be loaded.')];
+  const graphChecks = [readinessCheck('graph-integrity', 'warn', 'Not evaluated because configuration could not be loaded.')];
+  return {
+    ...payload,
+    static: staticChecks,
+    live: liveChecks,
+    graph: graphChecks,
+    configConsistency: { ok: false, issues: [`Config load failed: ${message}`], warnings: [], missingStandardScales: [...STANDARD_SCALES], orchestrator: { id: 'unknown', eligible: false, presentInRegistry: false, enabled: false, participantMode: false }, scaleCoverage: {} },
+    summary: { ready: false, warnings: [`Config load failed: ${message}`] },
+  };
+}
+
+function redactDoctorText(value: unknown): string {
+  return String(value).replace(/\b[A-Za-z0-9_-]{32,}\b/g, '[redacted]');
 }
 
 export function renderDoctorText(payload: Record<string, any>): string {
@@ -268,6 +284,17 @@ export function renderDoctorText(payload: Record<string, any>): string {
     `- Config consistency: ${payload.configConsistency?.ok ? 'ok' : 'issues found'}`,
     `- Ready: ${payload.summary?.ready ? 'yes' : 'no'}`,
   ];
-  for (const warning of payload.summary?.warnings ?? []) lines.push(`- Warning: ${warning}`);
+  for (const warning of payload.summary?.warnings ?? []) lines.push(`- Warning: ${redactDoctorText(warning)}`);
+  for (const [title, checks] of [
+    ['Static readiness', payload.static],
+    ['Live readiness', payload.live],
+    ['Graph readiness', payload.graph],
+  ] as const) {
+    lines.push(`${title}:`);
+    for (const check of Array.isArray(checks) ? checks : []) {
+      const timing = typeof check.latencyMs === 'number' ? ` (${check.latencyMs}ms)` : '';
+      lines.push(`- ${check.id}: ${check.status} — ${redactDoctorText(check.reason ?? 'No issue observed.')}${timing}`);
+    }
+  }
   return lines.join('\n');
 }

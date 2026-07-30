@@ -12,6 +12,8 @@ export const SUPERVISOR_IPC_METHODS = [
 ] as const;
 
 export const SUPERVISOR_IPC_MAX_FRAME_BYTES = 1024 * 1024;
+export const ROOM_LIST_MAX_ROW_BYTES = 64 * 1024;
+export const ROOM_LIST_MAX_RESPONSE_BYTES = SUPERVISOR_IPC_MAX_FRAME_BYTES - 16 * 1024;
 
 export type SupervisorIpcMethod = typeof SUPERVISOR_IPC_METHODS[number];
 export type SupervisorIpcRequest = { id: string; token: string; method: SupervisorIpcMethod; params?: unknown };

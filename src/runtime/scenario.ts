@@ -15,7 +15,7 @@ import { coordinateTask } from './coordinator.js';
 import { writeRoomManifest } from './rooms/manifest.js';
 import type { NativeGatewaySupervisor } from './supervisor.js';
 import type { AgentSessionAdapter, WorkerAssignment, WorkerResult, WorkerSession } from './types.js';
-import { createRoomWorktree } from './worktree.js';
+import { createRoomWorktree, repositoryDetails } from './worktree.js';
 
 type ScenarioSession = WorkerSession;
 type SteerOutcome = { acknowledged: boolean; consumed?: boolean; reason?: string };
@@ -52,6 +52,8 @@ export type ScenarioCOptions = {
   claude?: ClaudeLocalAdapterOptions;
   /** Per-room provider mix; defaults to one Codex room and one Claude room. */
   providers?: readonly ['codex' | 'claude', 'codex' | 'claude'];
+  /** Per-repository settings keyed by canonical repository identity, taken from the loaded config. */
+  repositories?: Readonly<Record<string, { defaultBaseRef?: string }>>;
   adapterFactory?: ScenarioRoomAdapterFactory;
 };
 export type ScenarioCServices = { supervisor: Pick<NativeGatewaySupervisor, 'sessions' | 'scheduler' | 'recovery'> };
@@ -171,7 +173,12 @@ async function runRoom(paths: ZigrixPaths, options: ScenarioCOptions, services: 
     if (scheduled.delete(id) && scheduler.get(id)?.state === 'RUNNING') scheduler.complete(id);
   };
   try {
-    const handoff = createRoomWorktree({ repoPath: options.repoPath, taskId, roomId });
+    // The identity-keyed lookup belongs to this wiring layer; the worktree primitive takes one resolved ref.
+    const configuredBaseRef = options.repositories?.[repositoryDetails(options.repoPath).identity]?.defaultBaseRef;
+    const handoff = createRoomWorktree({
+      repoPath: options.repoPath, taskId, roomId,
+      ...(configuredBaseRef === undefined ? {} : { defaultBaseRef: configuredBaseRef }),
+    });
     const creation = createPipelineTask(paths, {
       title: `${options.title} (${provider})`, description: options.description, taskId,
       projectDir: handoff.worktree.path, orchestratorAgentId: AGENT, requiredAgents: [AGENT], requireQa: false, requireSecurity: false,

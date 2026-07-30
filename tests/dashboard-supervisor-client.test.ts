@@ -56,6 +56,22 @@ function configure(socketPath: string, token: string): void {
 function proof(token: string, nonce: unknown): string {
   return crypto.createHmac('sha256', token).update(`zigrix-supervisor-v1\0${nonce}`).digest('hex');
 }
+function validRoomRow(): Record<string, unknown> {
+  return {
+    roomId: 'room-1',
+    taskId: 'task-1',
+    leaseEpoch: 1,
+    eventCount: 2,
+    steerCount: 3,
+    taskStatus: 'RUNNING',
+    worktree: { path: '/workspace/task-1', branch: 'task-1', baseSha: 'abc123' },
+    sessions: [{ recipient: 'codex:primary', provider: 'codex', state: 'RUNNING' }],
+    blocked: { reason: 'provider_quota', stage: 'worker_await', provider: 'codex' },
+    lastPhase: 'ROOM_BLOCKED',
+    lastEventAt: '2026-07-30T00:00:00.000Z',
+    diagnostic: 'manifest_invalid',
+  };
+}
 
 describe('dashboard supervisor client', () => {
   it('authenticates the supervisor before sending the bearer token on a separate project connection', async () => {
@@ -70,9 +86,9 @@ describe('dashboard supervisor client', () => {
     expect(server.requests[0]).toMatchObject({ method: 'hello', token: '' });
     expect(server.requests[1]).toMatchObject({ method: 'room.project', token, params: { roomId: 'room-1', actorId: 'verified-user' } });
   });
-  it('authenticates and sends room list IPC requests on a second connection', async () => {
+  it('parses fully populated room list summaries and keeps the rows shape consumed by zigrix-store', async () => {
     const token = 'c'.repeat(64);
-    const rooms = [{ roomId: 'room-1', taskId: 'task-1', leaseEpoch: 1, eventCount: 2, steerCount: 3 }];
+    const rooms = [validRoomRow()];
     const summary = { generatedAt: '2026-07-30T00:00:00.000Z', rows: rooms, truncated: false };
     const server = await startServer((request) => request.method === 'hello'
       ? { id: request.id, ok: true, result: { nonce: request.params.nonce, proof: proof(token, request.params.nonce) } }
@@ -84,6 +100,32 @@ describe('dashboard supervisor client', () => {
     expect(server.requests).toHaveLength(4);
     expect(server.requests[0]).toMatchObject({ method: 'hello', token: '' });
     expect(server.requests[1]).toMatchObject({ method: 'room.list', token, params: { taskId: 'task-1' } });
+  });
+
+  it.each([
+    ['is missing a required field', (() => {
+      const { taskStatus: _, ...row } = validRoomRow();
+      return row;
+    })()],
+    ['has an unknown key', { ...validRoomRow(), unexpected: true }],
+    ['has an out-of-enum session provider', {
+      ...validRoomRow(),
+      sessions: [{ recipient: 'unknown:primary', provider: 'unknown', state: 'RUNNING' }],
+    }],
+    ['has an out-of-enum blocked reason', {
+      ...validRoomRow(),
+      blocked: { reason: 'provider_error', stage: 'worker_await', provider: 'codex' },
+    }],
+    ['has a non-numeric event count', { ...validRoomRow(), eventCount: '2' }],
+  ])('rejects a room list row that %s with a protocol error', async (_description, row) => {
+    const token = 'd'.repeat(64);
+    const summary = { generatedAt: '2026-07-30T00:00:00.000Z', rows: [row], truncated: false };
+    const server = await startServer((request) => request.method === 'hello'
+      ? { id: request.id, ok: true, result: { nonce: request.params.nonce, proof: proof(token, request.params.nonce) } }
+      : { id: request.id, ok: true, result: summary });
+    configure(server.socketPath, token);
+
+    await expect(supervisorClient.listRoomsSummary()).rejects.toMatchObject<Partial<SupervisorClientError>>({ code: 'protocol' });
   });
   it('authenticates and sends steer IPC requests on a second connection', async () => {
     const token = 'b'.repeat(64);
