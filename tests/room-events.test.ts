@@ -209,7 +209,8 @@ describe('room events', () => {
     fs.symlinkSync(outside, path.join(baseDir, 'rooms', 'room-link'));
     expect(() => readRoomEvents(baseDir, 'room-link')).toThrow(/unsafe/i);
 
-    fs.mkdirSync(path.join(baseDir, 'rooms', 'room-a'), { recursive: true });
+    // The room must carry authority before the symlinked event path becomes reachable.
+    writeRoomManifest(baseDir, { schemaVersion: 1, roomId: 'room-a', taskId: 'TASK-A', leaseEpoch: 1 });
     fs.symlinkSync(path.join(outside, 'events.jsonl'), path.join(baseDir, 'rooms', 'room-a', 'events.jsonl'));
     expect(() => readRoomEvents(baseDir, 'room-a')).toThrow(/unsafe/i);
   });

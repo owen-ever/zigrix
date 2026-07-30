@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { strictCanonicalJsonData } from '../../state/task-store.js';
 import { readRoomManifest } from '../rooms/manifest.js';
 import { appendSteerJournalWhileLocked, digestSteerIntent, readSteerJournal, SteerConflictError, steerIdFor, steerTransportForRecipient, withSteerRoomLock, type SteerJournalEvent, type SteerTransport } from './journal.js';
 
@@ -33,7 +34,10 @@ async function deliver(input: { baseDir: string; provider: SteerProvider; actor:
 
 /** Durably create an intent and its exact provider write before calling the provider. */
 export async function dispatchSteer(input: DispatchSteerInput): Promise<SteerJournalEvent> {
-  const kind = input.kind ?? 'input'; const digest = digestSteerIntent({ recipient: input.recipient, kind, payload: input.payload, turnId: input.turnId }); const steerId = steerIdFor(input.roomId, input.idempotencyKey); let sending: SteerJournalEvent | undefined; let duplicate: SteerJournalEvent | undefined;
+  const kind = input.kind ?? 'input';
+  const payload = strictCanonicalJsonData(input.payload, 'steer payload');
+  const digest = digestSteerIntent({ recipient: input.recipient, kind, payload, ...(input.turnId === undefined ? {} : { turnId: input.turnId }) });
+  const steerId = steerIdFor(input.roomId, input.idempotencyKey); let sending: SteerJournalEvent | undefined; let duplicate: SteerJournalEvent | undefined;
   withSteerRoomLock(input.baseDir, input.roomId, () => {
     assertLease(input.baseDir, input.roomId, input.leaseEpoch); const events = readSteerJournal(input.baseDir, input.roomId); const sameKey = events.find((event) => event.idempotencyKey === input.idempotencyKey);
     if (sameKey) {
@@ -43,7 +47,7 @@ export async function dispatchSteer(input: DispatchSteerInput): Promise<SteerJou
       return;
     }
     steerTransportForRecipient(input.recipient); if (halted(events, input.recipient)) throw new SteerDeliveryHaltedError(input.roomId, input.recipient);
-    const intent = appendSteerJournalWhileLocked(input.baseDir, { roomId: input.roomId, steerId, leaseEpoch: input.leaseEpoch, recipient: input.recipient, actor: input.actor, phase: 'intent_durable', at: clock(input.now), idempotencyKey: input.idempotencyKey, digest, kind, payload: input.payload, ...(input.turnId === undefined ? {} : { turnId: input.turnId }) });
+    const intent = appendSteerJournalWhileLocked(input.baseDir, { roomId: input.roomId, steerId, leaseEpoch: input.leaseEpoch, recipient: input.recipient, actor: input.actor, phase: 'intent_durable', at: clock(input.now), idempotencyKey: input.idempotencyKey, digest, kind, payload, ...(input.turnId === undefined ? {} : { turnId: input.turnId }) });
     sending = appendFromIntent(input.baseDir, intent, input.leaseEpoch, 'sending', input.actor, clock(input.now), { attempt: 1, attemptId: id(), startedAt: clock(input.now) });
   });
   if (duplicate) return duplicate; return deliver(input, sending!);

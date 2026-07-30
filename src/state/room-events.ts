@@ -47,6 +47,8 @@ const ROOM_EVENT_PHASES: readonly RoomEventPhase[] = [
   'DELIVERY_UNKNOWN', 'ROOM_FAILED',
 ];
 const MAX_PAYLOAD_BYTES = 32 * 1024;
+export const ROOM_EVENT_DEFAULT_MAXIMUM_BYTES = 256 * 1024;
+
 
 const NEXT_PHASES: Readonly<Record<RoomEventPhase, readonly RoomEventPhase[]>> = {
   ROOM_CREATED: ['ORCHESTRATOR_SESSION', 'ROOM_BLOCKED', 'DELIVERY_UNKNOWN', 'ROOM_FAILED'],
@@ -220,7 +222,14 @@ function validateRoomEvent(value: unknown, roomId: string, expectedSeq: number, 
   };
 }
 
-function readRows(eventsFile: string, maximumBytes = Number.MAX_SAFE_INTEGER): Record<string, unknown>[] {
+export class RoomEventReadLimitError extends Error {
+  constructor(maximumBytes: number) {
+    super(`Room event log exceeds read limit of ${maximumBytes} bytes`);
+    this.name = 'RoomEventReadLimitError';
+  }
+}
+
+function readRows(eventsFile: string, maximumBytes = ROOM_EVENT_DEFAULT_MAXIMUM_BYTES): Record<string, unknown>[] {
   let fd: number;
   try {
     fd = fs.openSync(eventsFile, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
@@ -232,7 +241,7 @@ function readRows(eventsFile: string, maximumBytes = Number.MAX_SAFE_INTEGER): R
   try {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile()) throw new Error('Unsafe room event file');
-    if (stat.size > maximumBytes) throw new Error('Room event log exceeds read limit');
+    if (stat.size > maximumBytes) throw new RoomEventReadLimitError(maximumBytes);
     const bytes = Buffer.alloc(stat.size);
     let offset = 0;
     while (offset < bytes.length) {
@@ -258,13 +267,17 @@ function readRows(eventsFile: string, maximumBytes = Number.MAX_SAFE_INTEGER): R
   }
 }
 
-function parseRoomEvents(eventsFile: string, roomId: string, maximumBytes = Number.MAX_SAFE_INTEGER): RoomEvent[] {
+function parseRoomEvents(
+  eventsFile: string,
+  roomId: string,
+  manifest: RoomManifest,
+  maximumBytes = ROOM_EVENT_DEFAULT_MAXIMUM_BYTES,
+): RoomEvent[] {
   const events: RoomEvent[] = [];
-  let taskId: string | undefined;
   for (const row of readRows(eventsFile, maximumBytes)) {
-    const event = validateRoomEvent(row, roomId, events.length + 1, taskId);
+    const event = validateRoomEvent(row, roomId, events.length + 1, manifest.taskId);
+    if (event.leaseEpoch > manifest.leaseEpoch) throw new Error('Room event lease epoch exceeds manifest');
     assertTransition(events, event.phase, event.leaseEpoch, event.payload);
-    taskId ??= event.taskId;
     events.push(event);
   }
   return events;
@@ -308,7 +321,7 @@ function appendRoomEventWhileLocked(
   if (!manifest) throw new Error(`Room manifest not found: ${input.roomId}`);
   if (manifest.taskId !== input.taskId) throw new Error('Room event task identity mismatch');
   if (manifest.leaseEpoch !== input.leaseEpoch) throw new Error('Room event lease epoch mismatch');
-  const events = parseRoomEvents(eventsFile, input.roomId);
+  const events = parseRoomEvents(eventsFile, input.roomId, manifest);
   if (events.length > 0 && events[0].taskId !== input.taskId) throw new Error('Room event task identity mismatch');
   assertTransition(events, input.phase, input.leaseEpoch, payload);
   const row = {
@@ -359,7 +372,7 @@ export function ensureRoomCreated(
     } else {
       writeRoomManifestWhileLocked(baseDir, manifest);
     }
-    const events = parseRoomEvents(roomEventPath(baseDir, manifest.roomId, true), manifest.roomId);
+    const events = parseRoomEvents(roomEventPath(baseDir, manifest.roomId, true), manifest.roomId, current ?? manifest);
     if (events.length > 0) {
       const first = events[0];
       if (first.phase !== 'ROOM_CREATED' ||
@@ -379,7 +392,9 @@ export function ensureRoomCreated(
   }
 }
 
-export function readRoomEvents(baseDir: string, roomId: string, maximumBytes = Number.MAX_SAFE_INTEGER): RoomEvent[] {
+export function readRoomEvents(baseDir: string, roomId: string, maximumBytes = ROOM_EVENT_DEFAULT_MAXIMUM_BYTES): RoomEvent[] {
   assertRoomId(roomId);
-  return parseRoomEvents(roomEventPath(baseDir, roomId, false), roomId, maximumBytes);
+  const manifest = readRoomManifest(baseDir, roomId);
+  if (!manifest) throw new Error(`Room manifest not found: ${roomId}`);
+  return parseRoomEvents(roomEventPath(baseDir, roomId, false), roomId, manifest, maximumBytes);
 }

@@ -260,7 +260,7 @@ function roomListDiagnostic(roomId: string, diagnostic: 'manifest_invalid' | 'ro
 }
 function roomManifestDiagnostic(error: unknown): 'manifest_invalid' | 'room_read_failed' {
   const message = error instanceof Error ? error.message : '';
-  return error instanceof SyntaxError || message.startsWith('Invalid room ')
+  return error instanceof SyntaxError || message.startsWith('Invalid room manifest')
     ? 'manifest_invalid'
     : 'room_read_failed';
 }
@@ -383,17 +383,37 @@ function listRooms(
   const generatedAt = new Date().toISOString();
   const roomsDir = path.join(paths.baseDir, 'rooms');
   if (!fs.existsSync(roomsDir)) return { generatedAt, rows: [], truncated: false };
+  const roomsStat = fs.lstatSync(roomsDir);
+  if (!roomsStat.isDirectory() || roomsStat.isSymbolicLink()) throw new Error('Unsafe rooms directory');
   const candidates = fs.readdirSync(roomsDir, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && !entry.isSymbolicLink())
-    .map((entry) => entry.name)
-    .sort((left, right) => left.localeCompare(right));
+    .map((entry) => ({ roomId: entry.name, unsafe: !entry.isDirectory() || entry.isSymbolicLink() }))
+    .sort((left, right) => left.roomId.localeCompare(right.roomId));
   // Unfiltered requests scan only enough candidates to fill the row limit. Filtered
   // requests may inspect up to the fixed scan budget to find matching rows.
   const scanLimit = input.taskId === undefined ? input.limit : ROOM_SUMMARY_MAX_CANDIDATES;
   const selected = candidates.slice(0, scanLimit);
   let truncated = candidates.length > selected.length;
   const rows: RoomListRow[] = [];
-  for (const roomId of selected) {
+  for (const candidate of selected) {
+    const roomId = candidate.roomId;
+    if (candidate.unsafe) {
+      if (input.taskId !== undefined) {
+        truncated = true;
+        continue;
+      }
+      if (rows.length >= input.limit) {
+        truncated = true;
+        break;
+      }
+      const row = roomListDiagnostic(roomId, 'room_read_failed');
+      const responseBytes = Buffer.byteLength(JSON.stringify({ generatedAt, rows: [...rows, row], truncated: true }), 'utf8');
+      if (responseBytes > ROOM_LIST_MAX_RESPONSE_BYTES) {
+        truncated = true;
+        continue;
+      }
+      rows.push(row);
+      continue;
+    }
     if (rows.length >= input.limit) {
       truncated = true;
       break;
@@ -423,8 +443,8 @@ function listRooms(
       } else {
         try {
           row = roomListRow(paths, sessions, scheduler, scheduledRecipients, manifest);
-        } catch (error) {
-          row = roomListDiagnostic(roomId, roomManifestDiagnostic(error));
+        } catch {
+          row = roomListDiagnostic(roomId, 'room_read_failed');
         }
       }
     }

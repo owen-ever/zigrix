@@ -1,12 +1,15 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { canonicalJson, strictCanonicalJsonData } from '../../state/task-store.js';
 import { acquireRoomLock, assertRoomId, readRoomManifest } from '../rooms/manifest.js';
 
 export const STEER_PHASES = ['intent_durable', 'sending', 'acknowledged', 'consumed', 'rejected', 'delivery_unknown'] as const;
 export type SteerPhase = typeof STEER_PHASES[number];
 export type SteerAckSource = 'provider_ack' | 'operator_assumed';
 export type SteerTransport = 'codex' | 'claude';
+export const STEER_JOURNAL_DEFAULT_MAXIMUM_BYTES = 256 * 1024;
+
 
 export type SteerJournalEvent = {
   schemaVersion: 1;
@@ -44,16 +47,10 @@ export function steerTransportForRecipient(recipient: string): SteerTransport {
   return match[1] as SteerTransport;
 }
 
-function canonical(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
-  const object = value as Record<string, unknown>;
-  return `{${Object.keys(object).sort().map((key) => `${JSON.stringify(key)}:${canonical(object[key])}`).join(',')}}`;
+export function digestSteerIntent(value: unknown): string {
+  return crypto.createHash('sha256').update(canonicalJson(value)).digest('hex');
 }
 
-export function digestSteerIntent(value: unknown): string {
-  return crypto.createHash('sha256').update(canonical(value)).digest('hex');
-}
 
 export function steerIdFor(roomId: string, idempotencyKey: string): string {
   assertRoomId(roomId);
@@ -65,27 +62,73 @@ export function steerJournalPath(baseDir: string, roomId: string): string {
   assertRoomId(roomId);
   return path.join(path.resolve(baseDir), 'rooms', roomId, 'steer', 'journal.jsonl');
 }
+function isContained(parent: string, target: string): boolean {
+  const relative = path.relative(parent, target);
+  return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative));
+}
+
+function assertJournalDirectory(directory: string, canonicalRoot: string): void {
+  const stat = fs.lstatSync(directory);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`Unsafe steer journal directory: ${directory}`);
+  if (!isContained(canonicalRoot, fs.realpathSync(directory))) throw new Error(`Unsafe steer journal directory: ${directory}`);
+}
+
+function validateJournalAncestors(baseDir: string, roomId: string, createSteer: boolean): string {
+  const filename = steerJournalPath(baseDir, roomId);
+  const root = path.resolve(baseDir);
+  const rooms = path.dirname(path.dirname(path.dirname(filename)));
+  const room = path.dirname(path.dirname(filename));
+  const steer = path.dirname(filename);
+  if (!isContained(root, rooms) || !isContained(rooms, room) || !isContained(room, steer) || !isContained(steer, filename)) {
+    throw new Error('Unsafe steer journal path');
+  }
+  const canonicalRoot = fs.realpathSync(root);
+  assertJournalDirectory(root, canonicalRoot);
+  if (createSteer) fs.mkdirSync(rooms, { recursive: true, mode: 0o700 });
+  if (fs.existsSync(rooms)) assertJournalDirectory(rooms, canonicalRoot);
+  if (!fs.existsSync(room)) return filename;
+  assertJournalDirectory(room, canonicalRoot);
+  if (createSteer) fs.mkdirSync(steer, { recursive: true, mode: 0o700 });
+  if (fs.existsSync(steer)) assertJournalDirectory(steer, canonicalRoot);
+  return filename;
+}
 
 function fsyncDirectory(directory: string): void {
   const fd = fs.openSync(directory, 'r');
   try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }
 
+function timestamp(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const parsed = new Date(value);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString() === value;
+}
+
 function parseEvent(value: unknown, roomId: string): SteerJournalEvent {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid steer journal event');
   const event = value as Partial<SteerJournalEvent>;
+  const common = ['schemaVersion', 'roomId', 'seq', 'steerId', 'leaseEpoch', 'recipient', 'actor', 'phase', 'at', 'idempotencyKey', 'digest', 'kind', 'payload', 'turnId'];
+  const phaseFields: Record<SteerPhase, string[]> = {
+    intent_durable: [], sending: ['attempt', 'attemptId', 'startedAt'], acknowledged: ['ackSource'],
+    consumed: [], rejected: ['reason'], delivery_unknown: ['reason'],
+  };
+  const allowed = new Set([...common, ...phaseFields[event.phase as SteerPhase] ?? []]);
+  if (Object.keys(event).some((key) => !allowed.has(key))) throw new Error('Unexpected steer journal event field');
   if (event.schemaVersion !== 1 || event.roomId !== roomId || !Number.isSafeInteger(event.seq) || (event.seq ?? 0) < 1 ||
-      typeof event.steerId !== 'string' || typeof event.idempotencyKey !== 'string' || typeof event.digest !== 'string' ||
-      typeof event.at !== 'string' || !STEER_PHASES.includes(event.phase as SteerPhase) ||
+      typeof event.steerId !== 'string' || typeof event.idempotencyKey !== 'string' || !/^[a-f0-9]{64}$/.test(event.digest ?? '') ||
+      !timestamp(event.at) || !STEER_PHASES.includes(event.phase as SteerPhase) ||
       !Number.isSafeInteger(event.leaseEpoch) || (event.leaseEpoch ?? 0) < 1 ||
       typeof event.recipient !== 'string' || typeof event.actor !== 'string' || event.actor.length === 0 || event.actor.length > 256 ||
-      (event.kind !== 'input' && event.kind !== 'interrupt')) throw new Error('Invalid steer journal event');
+      (event.kind !== 'input' && event.kind !== 'interrupt') || !Object.hasOwn(event, 'payload')) throw new Error('Invalid steer journal event');
+  const payload = strictCanonicalJsonData(event.payload, 'steer payload');
+  if (event.turnId !== undefined && typeof event.turnId !== 'string') throw new Error('Invalid steer journal turnId');
   steerTransportForRecipient(event.recipient);
   if (event.steerId !== steerIdFor(roomId, event.idempotencyKey)) throw new Error('Invalid steer journal identity');
-  if (event.phase === 'sending' && (!Number.isSafeInteger(event.attempt) || (event.attempt ?? 0) < 1 || typeof event.attemptId !== 'string' || event.attemptId.length === 0 || typeof event.startedAt !== 'string')) throw new Error('Invalid sending steer journal event');
-  if (event.phase !== 'sending' && (event.attempt !== undefined || event.attemptId !== undefined || event.startedAt !== undefined)) throw new Error('Unexpected sending fields in steer journal event');
+  if (event.digest !== digestSteerIntent({ recipient: event.recipient, kind: event.kind, payload, ...(event.turnId === undefined ? {} : { turnId: event.turnId }) })) throw new Error('Invalid steer journal digest');
+  if (event.phase === 'sending' && (!Number.isSafeInteger(event.attempt) || (event.attempt ?? 0) < 1 || typeof event.attemptId !== 'string' || event.attemptId.length === 0 || !timestamp(event.startedAt))) throw new Error('Invalid sending steer journal event');
   if (event.phase === 'acknowledged' && event.ackSource !== 'provider_ack' && event.ackSource !== 'operator_assumed') throw new Error('Invalid acknowledged steer journal event');
-  return event as SteerJournalEvent;
+  if ((event.phase === 'rejected' || event.phase === 'delivery_unknown') && typeof event.reason !== 'string') throw new Error('Invalid terminal steer journal event');
+  return { ...event, payload } as SteerJournalEvent;
 }
 
 function validateJournal(events: SteerJournalEvent[], roomId: string): void {
@@ -107,7 +150,7 @@ function validateJournal(events: SteerJournalEvent[], roomId: string): void {
       intents.set(event.steerId, event); latest.set(event.steerId, event); continue;
     }
     if (event.idempotencyKey !== intent.idempotencyKey || event.digest !== intent.digest || event.kind !== intent.kind ||
-        event.recipient !== intent.recipient || canonical(event.payload) !== canonical(intent.payload) || event.turnId !== intent.turnId) throw new Error(`Immutable steer intent changed for ${event.steerId}`);
+        event.recipient !== intent.recipient || canonicalJson(event.payload) !== canonicalJson(intent.payload) || event.turnId !== intent.turnId) throw new Error(`Immutable steer intent changed for ${event.steerId}`);
     if (event.leaseEpoch < prior!.leaseEpoch) throw new Error(`Non-monotonic steer lease epoch for ${event.steerId}`);
     if (event.phase === 'intent_durable') throw new Error(`Duplicate steer intent for ${event.steerId}`);
     const allowed = prior!.phase === 'intent_durable' && event.phase === 'sending'
@@ -118,15 +161,22 @@ function validateJournal(events: SteerJournalEvent[], roomId: string): void {
     if (!allowed) throw new Error(`Invalid steer transition ${prior!.phase} -> ${event.phase}`);
     if (event.phase === 'sending') {
       const previousAttempt = lastSending.get(event.steerId);
-      if (previousAttempt && (event.attempt! <= previousAttempt.attempt! || event.startedAt! < previousAttempt.startedAt! || event.attemptId === previousAttempt.attemptId)) throw new Error(`Non-monotonic steer attempt for ${event.steerId}`);
+      if (previousAttempt && (event.attempt! <= previousAttempt.attempt! || Date.parse(event.startedAt!) < Date.parse(previousAttempt.startedAt!) || event.attemptId === previousAttempt.attemptId)) throw new Error(`Non-monotonic steer attempt for ${event.steerId}`);
       lastSending.set(event.steerId, event);
     }
     latest.set(event.steerId, event);
   }
 }
 
-export function readSteerJournal(baseDir: string, roomId: string, maximumBytes = Number.MAX_SAFE_INTEGER): SteerJournalEvent[] {
-  const filename = steerJournalPath(baseDir, roomId);
+export class SteerJournalReadLimitError extends Error {
+  constructor(maximumBytes: number) {
+    super(`Steer journal exceeds read limit of ${maximumBytes} bytes`);
+    this.name = 'SteerJournalReadLimitError';
+  }
+}
+
+export function readSteerJournal(baseDir: string, roomId: string, maximumBytes = STEER_JOURNAL_DEFAULT_MAXIMUM_BYTES): SteerJournalEvent[] {
+  const filename = validateJournalAncestors(baseDir, roomId, false);
   let fd: number;
   try {
     fd = fs.openSync(filename, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
@@ -137,7 +187,7 @@ export function readSteerJournal(baseDir: string, roomId: string, maximumBytes =
   try {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile()) throw new Error('Unsafe steer journal');
-    if (stat.size > maximumBytes) throw new Error('Steer journal exceeds summary read limit');
+    if (stat.size > maximumBytes) throw new SteerJournalReadLimitError(maximumBytes);
     const bytes = Buffer.alloc(stat.size);
     let offset = 0;
     while (offset < bytes.length) {
@@ -159,12 +209,8 @@ export function readSteerJournal(baseDir: string, roomId: string, maximumBytes =
   }
 }
 
-function ensureJournalDirectories(filename: string): void {
-  const steer = path.dirname(filename); const room = path.dirname(steer);
-  const roomCreated = !fs.existsSync(room); fs.mkdirSync(room, { recursive: true, mode: 0o700 });
-  const steerCreated = !fs.existsSync(steer); fs.mkdirSync(steer, { recursive: true, mode: 0o700 });
-  if (roomCreated) fsyncDirectory(room);
-  if (steerCreated) { fsyncDirectory(steer); fsyncDirectory(room); }
+function ensureJournalDirectories(baseDir: string, roomId: string): string {
+  return validateJournalAncestors(baseDir, roomId, true);
 }
 
 /** Caller must own the room lock. Each append is durable before returning. */
@@ -174,10 +220,12 @@ export function appendSteerJournalWhileLocked(baseDir: string, event: Omit<Steer
   const events = readSteerJournal(baseDir, event.roomId);
   const appended = parseEvent({ ...event, schemaVersion: 1, seq: (events.at(-1)?.seq ?? 0) + 1 }, event.roomId);
   validateJournal([...events, appended], event.roomId);
-  const filename = steerJournalPath(baseDir, event.roomId);
-  ensureJournalDirectories(filename);
-  const fd = fs.openSync(filename, fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_WRONLY, 0o600);
-  try { fs.writeFileSync(fd, `${JSON.stringify(appended)}\n`); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  const filename = ensureJournalDirectories(baseDir, event.roomId);
+  const fd = fs.openSync(filename, fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
+  try {
+    if (!fs.fstatSync(fd).isFile()) throw new Error('Unsafe steer journal');
+    fs.writeFileSync(fd, `${JSON.stringify(appended)}\n`); fs.fsyncSync(fd);
+  } finally { fs.closeSync(fd); }
   fsyncDirectory(path.dirname(filename));
   return appended;
 }

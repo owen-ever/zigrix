@@ -1,6 +1,6 @@
-import { readRoomEvents, type RoomEvent, type RoomEventPhase } from '../../state/room-events.js';
+import { readRoomEvents, ROOM_EVENT_DEFAULT_MAXIMUM_BYTES, type RoomEvent, type RoomEventPhase } from '../../state/room-events.js';
 import { readRoomManifest } from './manifest.js';
-import { readSteerJournal } from '../steer/journal.js';
+import { readSteerJournal, STEER_JOURNAL_DEFAULT_MAXIMUM_BYTES } from '../steer/journal.js';
 import { projectSteerJournal, type SteerProjection } from '../steer/projection.js';
 
 export type RoomProjectionEvent = {
@@ -49,13 +49,13 @@ function projectBlocked(events: RoomEvent[]): RoomBlockedProjection | null {
 export function projectRoom(baseDir: string, roomId: string): RoomProjection | undefined {
   const manifest = readRoomManifest(baseDir, roomId);
   if (!manifest) return undefined;
-  const events = readRoomEvents(baseDir, roomId);
+  const events = readRoomEvents(baseDir, roomId, ROOM_EVENT_DEFAULT_MAXIMUM_BYTES);
   return {
     roomId: manifest.roomId,
     taskId: manifest.taskId,
     leaseEpoch: manifest.leaseEpoch,
     events: events.map(redactEvent),
     blocked: projectBlocked(events),
-    steers: projectSteerJournal(readSteerJournal(baseDir, roomId)).map(({ reason: _reason, ...steer }) => steer),
+    steers: projectSteerJournal(readSteerJournal(baseDir, roomId, STEER_JOURNAL_DEFAULT_MAXIMUM_BYTES)).map(({ reason: _reason, ...steer }) => steer),
   };
 }

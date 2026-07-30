@@ -109,10 +109,13 @@ function parseRoomProjection(value: unknown, expected?: RoomProjectionIdentity):
         (expected.taskId !== undefined && value.taskId !== expected.taskId) ||
         (expected.leaseEpoch !== undefined && value.leaseEpoch !== expected.leaseEpoch)))) invalidResult('room projection');
 
+  // Captured after validation above; narrowing from the guard does not survive into the closure.
+  const projectionLease = value.leaseEpoch as number;
   const events = value.events.map((event) => {
     if (!isRecord(event) || !hasOnlyKeys(event, ['roomId', 'taskId', 'seq', 'leaseEpoch', 'phase', 'timestamp']) ||
         event.roomId !== value.roomId || event.taskId !== value.taskId || !isPositiveSafeInteger(event.seq) ||
-        event.leaseEpoch !== value.leaseEpoch || typeof event.phase !== 'string' || !ROOM_EVENT_PHASES.has(event.phase) ||
+        !isPositiveSafeInteger(event.leaseEpoch) || event.leaseEpoch > projectionLease ||
+        typeof event.phase !== 'string' || !ROOM_EVENT_PHASES.has(event.phase) ||
         !isTimestamp(event.timestamp)) {
       invalidResult('room projection');
     }

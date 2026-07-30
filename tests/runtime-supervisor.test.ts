@@ -12,7 +12,7 @@ import { callSupervisorIpc } from '../src/runtime/ipc/client.js';
 import { readRoomManifest, StaleLeaseEpochError, writeRoomManifest } from '../src/runtime/rooms/manifest.js';
 import { startOrAttachSupervisor } from '../src/runtime/supervisor.js';
 import { createRoomWorktree } from '../src/runtime/worktree.js';
-import { steerIdFor } from '../src/runtime/steer/journal.js';
+import { digestSteerIntent, steerIdFor } from '../src/runtime/steer/journal.js';
 import { resolvePaths } from '../src/state/paths.js';
 import { acquireDirectoryLock } from '../src/state/task-store.js';
 
@@ -170,7 +170,10 @@ describe('native gateway supervisor', () => {
     const intent = {
       schemaVersion: 1, roomId: 'room-journal', seq: 1, steerId: steerIdFor('room-journal', 'recovered'),
       leaseEpoch: 1, recipient: 'codex:worker', actor: 'system', phase: 'intent_durable', at: '2026-07-30T00:00:00.000Z',
-      idempotencyKey: 'recovered', digest: 'digest', kind: 'interrupt', payload: {},
+      idempotencyKey: 'recovered',
+      // A real content digest: a placeholder would only exercise the parser's fail-open path.
+      digest: digestSteerIntent({ recipient: 'codex:worker', kind: 'interrupt', payload: {}, turnId: undefined }),
+      kind: 'interrupt', payload: {},
     };
     const sending = { ...intent, seq: 2, phase: 'sending', attempt: 1, attemptId: 'attempt-1', startedAt: '2026-07-30T00:00:00.000Z' };
     fs.writeFileSync(journalPath, `${JSON.stringify(intent)}\n${JSON.stringify(sending)}\n`);

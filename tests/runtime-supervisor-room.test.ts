@@ -5,11 +5,12 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { defaultConfig } from '../src/config/defaults.js';
 import { zigrixConfigSchema } from '../src/config/schema.js';
 import { callSupervisorIpc } from '../src/runtime/ipc/client.js';
+import { projectRoom } from '../src/runtime/rooms/projection.js';
 import { writeRoomManifest } from '../src/runtime/rooms/manifest.js';
 import { createRoomSessionRegistry } from '../src/runtime/rooms/registry.js';
 import { startOrAttachSupervisor } from '../src/runtime/supervisor.js';
-import { readSteerJournal } from '../src/runtime/steer/journal.js';
-import { ensureRoomCreated } from '../src/state/room-events.js';
+import { readSteerJournal, STEER_JOURNAL_DEFAULT_MAXIMUM_BYTES, SteerJournalReadLimitError } from '../src/runtime/steer/journal.js';
+import { ensureRoomCreated, ROOM_EVENT_DEFAULT_MAXIMUM_BYTES, RoomEventReadLimitError } from '../src/state/room-events.js';
 import { resolvePaths } from '../src/state/paths.js';
 
 const cleanups: string[] = [];
@@ -86,6 +87,32 @@ describe('native gateway supervisor room IPC', () => {
     });
     await expect(callSupervisorIpc(supervisor.socketPath, fs.readFileSync(supervisor.tokenPath, 'utf8').trim(), 'room.list', { taskId: 'missing' })).resolves.toMatchObject({ rows: [], truncated: false });
     await expect(supervisor.steerRoom({ roomId: 'room-a', taskId: 'TASK-ROOM', leaseEpoch: 1, action: 'interrupt', recipient: 'claude:absent', idempotencyKey: 'no-provider', payload: {}, actor: 'runner' })).rejects.toMatchObject({ code: 'capability_unsupported' });
+    await supervisor.close();
+  });
+  it('rejects oversized event logs on the room projection authority path', async () => {
+    const paths = setup();
+    const supervisor = await startOrAttachSupervisor(paths);
+    createRoom(paths.baseDir, 'room-a');
+    fs.truncateSync(path.join(paths.baseDir, 'rooms', 'room-a', 'events.jsonl'), ROOM_EVENT_DEFAULT_MAXIMUM_BYTES + 1);
+
+    expect(() => projectRoom(paths.baseDir, 'room-a')).toThrow(RoomEventReadLimitError);
+    await expect(callSupervisorIpc(supervisor.socketPath, fs.readFileSync(supervisor.tokenPath, 'utf8').trim(), 'room.project', { roomId: 'room-a' }))
+      .rejects.toMatchObject({ code: 'internal', message: expect.stringMatching(/Room event log exceeds read limit/) });
+    await supervisor.close();
+  });
+
+  it('rejects oversized steer journals on the room projection authority path', async () => {
+    const paths = setup();
+    const supervisor = await startOrAttachSupervisor(paths);
+    createRoom(paths.baseDir, 'room-a');
+    const journal = path.join(paths.baseDir, 'rooms', 'room-a', 'steer', 'journal.jsonl');
+    fs.mkdirSync(path.dirname(journal), { recursive: true });
+    fs.writeFileSync(journal, '');
+    fs.truncateSync(journal, STEER_JOURNAL_DEFAULT_MAXIMUM_BYTES + 1);
+
+    expect(() => projectRoom(paths.baseDir, 'room-a')).toThrow(SteerJournalReadLimitError);
+    await expect(callSupervisorIpc(supervisor.socketPath, fs.readFileSync(supervisor.tokenPath, 'utf8').trim(), 'room.project', { roomId: 'room-a' }))
+      .rejects.toMatchObject({ code: 'internal', message: expect.stringMatching(/Steer journal exceeds read limit/) });
     await supervisor.close();
   });
   it('does not write redirect input after rejected or unknown interrupts', async () => {

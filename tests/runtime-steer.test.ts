@@ -30,7 +30,55 @@ describe('runtime steer journal', () => {
     ]);
     expect(event.phase).toBe('acknowledged');
   });
+  it('rejects a symlinked steer directory for reads and appends', () => {
+    const baseDir = setup();
+    const external = fs.mkdtempSync('/tmp/zigrix-steer-external-');
+    cleanups.push(external);
+    fs.symlinkSync(external, path.join(baseDir, 'rooms', 'room-a', 'steer'));
+
+    expect(() => readSteerJournal(baseDir, 'room-a')).toThrow(/unsafe steer journal directory/i);
+    expect(() => appendSteerJournal(baseDir, intent('room-a', 'symlinked-steer'))).toThrow(/unsafe steer journal directory/i);
+    expect(fs.existsSync(path.join(external, 'journal.jsonl'))).toBe(false);
+  });
   it('injects duplicates zero times and rejects digest-divergent keys', async () => { const baseDir = setup(); let writes = 0; const provider = async () => { writes++; return { acknowledged: true } as const; }; await dispatchSteer(request(baseDir, provider)); await dispatchSteer(request(baseDir, provider)); expect(writes).toBe(1); await expect(dispatchSteer(request(baseDir, provider, { payload: { text: 'different' } }))).rejects.toMatchObject({ statusCode: 409 }); });
+  it('rejects non-JSON payloads before either durable or provider delivery', async () => {
+    const baseDir = setup();
+    let writes = 0;
+    const provider = async () => { writes++; return { acknowledged: true } as const; };
+    const cyclic: { self?: unknown } = {}; cyclic.self = cyclic;
+    // A genuine sparse array (hole at index 0), built without a sparse literal.
+    const sparse: unknown[] = [];
+    sparse.length = 1;
+    for (const payload of [undefined, sparse, Number.POSITIVE_INFINITY, cyclic]) {
+      await expect(dispatchSteer(request(baseDir, provider, { idempotencyKey: `invalid-${String(payload)}`, payload }))).rejects.toThrow();
+    }
+    expect(writes).toBe(0);
+    expect(readSteerJournal(baseDir, 'room-a')).toEqual([]);
+  });
+  it('delivers the normalized payload that durable replay retains', async () => {
+    const baseDir = setup();
+    let delivered: unknown;
+    await dispatchSteer(request(baseDir, async ({ payload }) => { delivered = payload; return { acknowledged: true } as const; }, { payload: { z: -0, a: [{ b: 2, a: 1 }] } }));
+    const replayed = readSteerJournal(baseDir, 'room-a')[0]!.payload;
+    expect(delivered).toEqual(replayed);
+    expect(delivered).toEqual({ a: [{ a: 1, b: 2 }], z: 0 });
+  });
+  it('rejects forged journal fields, dates, and intent digests', () => {
+    const baseDir = setup();
+    const initial = intent('room-a', 'forged-row');
+    const journal = steerJournalPath(baseDir, 'room-a');
+    fs.mkdirSync(path.dirname(journal), { recursive: true });
+    for (const forged of [
+      { ...initial, extra: true },
+      { ...initial, digest: 'not-a-digest' },
+      { ...initial, at: 'not-a-date' },
+      { ...initial, ackSource: 'provider_ack' },
+      { ...initial, digest: digestSteerIntent({ recipient: initial.recipient, kind: initial.kind, payload: { changed: true } }) },
+    ]) {
+      fs.writeFileSync(journal, `${JSON.stringify({ ...forged, schemaVersion: 1, seq: 1 })}\n`);
+      expect(() => readSteerJournal(baseDir, 'room-a')).toThrow();
+    }
+  });
   it('fails closed for forged first acknowledged event', () => { const baseDir = setup(); const row = { ...intent('room-a', 'forged'), phase: 'acknowledged', ackSource: 'provider_ack', seq: 1, schemaVersion: 1 }; const journal = steerJournalPath(baseDir, 'room-a'); fs.mkdirSync(path.dirname(journal), { recursive: true }); fs.writeFileSync(journal, `${JSON.stringify(row)}\n`); expect(() => readSteerJournal(baseDir, 'room-a')).toThrow(/intent_durable/); });
   it('rejects a forged operator_assumed acknowledgement on an in-flight send', () => {
     const baseDir = setup();

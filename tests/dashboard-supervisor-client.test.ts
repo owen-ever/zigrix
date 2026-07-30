@@ -75,6 +75,17 @@ function validRoomProjection(): Record<string, unknown> {
     steers: [{ roomId: 'room-1', steerId: 'steer-1', seq: 1, status: 'delivered', transport: 'codex', recipient: 'codex:primary', kind: 'interrupt' }],
   };
 }
+function adoptedRoomProjection(): Record<string, unknown> {
+  return {
+    ...validRoomProjection(),
+    leaseEpoch: 2,
+    events: [
+      { roomId: 'room-1', taskId: 'task-1', seq: 1, leaseEpoch: 1, phase: 'ROOM_CREATED', timestamp: '2026-07-30T00:00:00.000Z' },
+      { roomId: 'room-1', taskId: 'task-1', seq: 2, leaseEpoch: 2, phase: 'ROOM_ADOPTED', timestamp: '2026-07-30T00:01:00.000Z' },
+    ],
+  };
+}
+
 
 function validRoomRow(): Record<string, unknown> {
   return {
@@ -111,6 +122,7 @@ describe('dashboard supervisor client', () => {
     ['contains an event for another room', { ...validRoomProjection(), events: [{ roomId: 'room-2', taskId: 'task-1', seq: 1, leaseEpoch: 1, phase: 'ROOM_CREATED', timestamp: '2026-07-30T00:00:00.000Z' }] }],
     ['contains an out-of-enum event phase', { ...validRoomProjection(), events: [{ roomId: 'room-1', taskId: 'task-1', seq: 1, leaseEpoch: 1, phase: 'UNKNOWN', timestamp: '2026-07-30T00:00:00.000Z' }] }],
     ['contains a steer for another room', { ...validRoomProjection(), steers: [{ roomId: 'room-2', steerId: 'steer-1', seq: 1, status: 'delivered', transport: 'codex', recipient: 'codex:primary', kind: 'interrupt' }] }],
+    ['contains an event lease epoch ahead of the projection', { ...validRoomProjection(), events: [{ roomId: 'room-1', taskId: 'task-1', seq: 1, leaseEpoch: 2, phase: 'ROOM_CREATED', timestamp: '2026-07-30T00:00:00.000Z' }] }],
   ])('rejects a projection that %s', async (_description, projection) => {
     const token = 'a'.repeat(64);
     const server = await startServer((request) => request.method === 'hello'
@@ -119,6 +131,37 @@ describe('dashboard supervisor client', () => {
     configure(server.socketPath, token);
 
     await expect(supervisorClient.projectRoom({ roomId: 'room-1' })).rejects.toMatchObject<Partial<SupervisorClientError>>({ code: 'protocol' });
+  });
+  it('accepts retained pre-adoption history for project and steer responses', async () => {
+    const token = 'g'.repeat(64);
+    const projection = adoptedRoomProjection();
+    const server = await startServer((request) => request.method === 'hello'
+      ? { id: request.id, ok: true, result: { nonce: request.params.nonce, proof: proof(token, request.params.nonce) } }
+      : { id: request.id, ok: true, result: request.method === 'room.steer' ? { projection } : projection });
+    configure(server.socketPath, token);
+
+    await expect(supervisorClient.projectRoom({ roomId: 'room-1' })).resolves.toEqual(projection);
+    await expect(supervisorClient.steerRoom({
+      roomId: 'room-1', taskId: 'task-1', leaseEpoch: 2, action: 'interrupt', recipient: 'codex:primary',
+      idempotencyKey: 'adopted-idempotency-key', payload: { command: 'stop' }, actor: 'verified-user',
+    })).resolves.toEqual({ projection });
+  });
+  it('rejects a steer response bound to another task', async () => {
+    const token = 'h'.repeat(64);
+    const projection = {
+      ...validRoomProjection(),
+      taskId: 'task-2',
+      events: [{ roomId: 'room-1', taskId: 'task-2', seq: 1, leaseEpoch: 1, phase: 'ROOM_CREATED', timestamp: '2026-07-30T00:00:00.000Z' }],
+    };
+    const server = await startServer((request) => request.method === 'hello'
+      ? { id: request.id, ok: true, result: { nonce: request.params.nonce, proof: proof(token, request.params.nonce) } }
+      : { id: request.id, ok: true, result: { projection } });
+    configure(server.socketPath, token);
+
+    await expect(supervisorClient.steerRoom({
+      roomId: 'room-1', taskId: 'task-1', leaseEpoch: 1, action: 'interrupt', recipient: 'codex:primary',
+      idempotencyKey: 'cross-wired-idempotency-key', payload: { command: 'stop' }, actor: 'verified-user',
+    })).rejects.toMatchObject<Partial<SupervisorClientError>>({ code: 'protocol' });
   });
   it('parses fully populated room list summaries and keeps the rows shape consumed by zigrix-store', async () => {
     const token = 'c'.repeat(64);

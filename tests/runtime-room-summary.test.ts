@@ -306,7 +306,7 @@ describe('room.list summary', () => {
     const append = (key: string) => appendSteerJournal(paths.baseDir, {
       roomId: 'room-steer', steerId: steerIdFor('room-steer', key), leaseEpoch: 1, recipient: 'codex:session',
       actor: 'test', phase: 'intent_durable' as const, at: '2026-01-01T00:00:00.000Z',
-      idempotencyKey: key, digest: digestSteerIntent(key), kind: 'input' as const, payload: { message: key },
+      idempotencyKey: key, digest: digestSteerIntent({ recipient: 'codex:session', kind: 'input', payload: { message: key } }), kind: 'input' as const, payload: { message: key },
     });
     append('one');
     append('two');
@@ -322,5 +322,38 @@ describe('room.list summary', () => {
       expect(() => readSteerJournal(paths.baseDir, 'room-steer', 256 * 1024)).toThrow(pattern);
       fs.writeFileSync(journal, valid);
     }
+  });
+  it('fails closed for symlinked steer authority and foreign task events', () => {
+    const paths = setup();
+    createRoom(paths.baseDir, 'room-events', 'TASK-A');
+    createRoom(paths.baseDir, 'room-steer-link', 'TASK-A');
+    const external = fs.mkdtempSync('/tmp/zigrix-external-steer-');
+    cleanups.push(external);
+    fs.symlinkSync(external, path.join(paths.baseDir, 'rooms', 'room-steer-link', 'steer'));
+    const eventsPath = path.join(paths.baseDir, 'rooms', 'room-events', 'events.jsonl');
+    const event = JSON.parse(fs.readFileSync(eventsPath, 'utf8')) as Record<string, unknown>;
+    fs.writeFileSync(eventsPath, `${JSON.stringify({ ...event, taskId: 'TASK-FOREIGN' })}\n`);
+
+    const summary = readRoomSummary(paths, { taskId: 'TASK-A', limit: 10 });
+    expect(summary.rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ roomId: 'room-events', diagnostic: 'room_read_failed' }),
+      expect.objectContaining({ roomId: 'room-steer-link', diagnostic: 'room_read_failed' }),
+    ]));
+  });
+
+  it('reports unsafe room entries without leaking them to scoped summaries', () => {
+    const paths = setup();
+    createRoom(paths.baseDir, 'room-safe', 'TASK-A');
+    const external = fs.mkdtempSync('/tmp/zigrix-external-room-');
+    cleanups.push(external);
+    fs.symlinkSync(external, path.join(paths.baseDir, 'rooms', 'room-unsafe'));
+
+    expect(readRoomSummary(paths, { limit: 10 }).rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ roomId: 'room-unsafe', diagnostic: 'room_read_failed' }),
+    ]));
+    expect(readRoomSummary(paths, { taskId: 'TASK-A', limit: 10 })).toMatchObject({
+      rows: [expect.objectContaining({ roomId: 'room-safe' })],
+      truncated: true,
+    });
   });
 });
