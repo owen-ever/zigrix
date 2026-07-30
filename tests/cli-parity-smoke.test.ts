@@ -10,19 +10,8 @@ import { describe, expect, it } from 'vitest';
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const nodeBin = process.execPath;
 
-function setupOpenClawConfig(tmpBase: string) {
-  const openclawHome = path.join(tmpBase, '.openclaw');
-  fs.mkdirSync(openclawHome, { recursive: true });
-  fs.writeFileSync(path.join(openclawHome, 'openclaw.json'), JSON.stringify({
-    agents: {
-      list: [
-        { id: 'main', default: true },
-        { id: 'orch-main', name: 'orch-main', identity: { theme: 'Orchestrator Agent' } },
-        { id: 'qa-main', name: 'qa-main', identity: { theme: 'QA Agent' } },
-      ],
-    },
-  }));
-  return openclawHome;
+function registerAgent(env: NodeJS.ProcessEnv, id: string, role: string) {
+  runCli(['agent', 'add', '--id', id, '--role', role, '--runtime', 'claude', '--include', '--json'], env);
 }
 
 type CliSnapshot = {
@@ -57,8 +46,7 @@ function committedSnapshot(result: Record<string, unknown>): CliSnapshot {
 describe('cli parity smoke', () => {
   it('runs the typed task lifecycle through the built CLI', () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'zigrix-cli-'));
-    const openclawHome = setupOpenClawConfig(tmpRoot);
-    const env = { ...process.env, HOME: tmpRoot, OPENCLAW_HOME: openclawHome };
+    const env = { ...process.env, HOME: tmpRoot };
     const orchestratorSessionKey = 'agent:orch-main:subagent:cli-orchestrator';
     const orchestratorSessionId = 'cli-orchestrator';
     const workerSessionKey = 'agent:qa-main:subagent:cli-qa';
@@ -73,6 +61,8 @@ describe('cli parity smoke', () => {
     ];
 
     runCli(['onboard', '--yes', '--json'], env);
+    registerAgent(env, 'orch-main', 'orchestrator');
+    registerAgent(env, 'qa-main', 'qa');
     const created = committedSnapshot(runCli([
       'task', 'create',
       '--title', 'CLI task',

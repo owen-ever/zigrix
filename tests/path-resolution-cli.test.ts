@@ -10,31 +10,17 @@ import { describe, expect, it } from 'vitest';
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const nodeBin = process.execPath;
 
-function setupOpenClawConfig(tmpBase: string) {
-  const openclawHome = path.join(tmpBase, '.openclaw');
-  fs.mkdirSync(openclawHome, { recursive: true });
-  fs.writeFileSync(path.join(openclawHome, 'openclaw.json'), JSON.stringify({
-    agents: {
-      list: [
-        { id: 'main', default: true },
-        { id: 'orch-main', name: 'orch-main', identity: { theme: 'Orchestrator Agent' } },
-        { id: 'qa-main', name: 'qa-main', identity: { theme: 'QA Agent' } },
-        { id: 'security-z', name: 'security-z', identity: { theme: 'Security Agent' } },
-        { id: 'security-a', name: 'security-a', identity: { theme: 'Security Agent' } },
-        { id: 'security-excluded', name: 'security-excluded', identity: { theme: 'Security Agent' } },
-        { id: 'security-disabled', name: 'security-disabled', identity: { theme: 'Security Agent' } },
-      ],
-    },
-  }));
-  return openclawHome;
+function registerAgent(env: NodeJS.ProcessEnv, id: string, role: string) {
+  execFileSync(nodeBin, [
+    'dist/index.js', 'agent', 'add', '--id', id, '--role', role, '--runtime', 'claude', '--include', '--json',
+  ], { cwd: repoRoot, env });
 }
 
 describe('path resolution CLI', () => {
   it('resolves runtime paths by alias and canonical key', () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'zigrix-path-cli-'));
-    const openclawHome = setupOpenClawConfig(tmpRoot);
     const projectsBaseDir = path.join(tmpRoot, 'workspace-projects');
-    const env = { ...process.env, HOME: tmpRoot, OPENCLAW_HOME: openclawHome };
+    const env = { ...process.env, HOME: tmpRoot };
 
     execFileSync(nodeBin, ['dist/index.js', 'onboard', '--yes', '--projects-base-dir', projectsBaseDir, '--json'], { cwd: repoRoot, env });
 
@@ -56,11 +42,16 @@ describe('path resolution CLI', () => {
 
   it('returns resolved paths and stable typed task command envelopes', () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'zigrix-task-paths-'));
-    const openclawHome = setupOpenClawConfig(tmpRoot);
-    const env = { ...process.env, HOME: tmpRoot, OPENCLAW_HOME: openclawHome };
+    const env = { ...process.env, HOME: tmpRoot };
     const taskId = 'DEV-20260713-001';
 
     execFileSync(nodeBin, ['dist/index.js', 'onboard', '--yes', '--json'], { cwd: repoRoot, env });
+    registerAgent(env, 'orch-main', 'orchestrator');
+    registerAgent(env, 'qa-main', 'qa');
+    registerAgent(env, 'security-z', 'security');
+    registerAgent(env, 'security-a', 'security');
+    registerAgent(env, 'security-excluded', 'security');
+    registerAgent(env, 'security-disabled', 'security');
     execFileSync(nodeBin, [
       'dist/index.js', 'agent', 'exclude', 'security-excluded', '--json',
     ], { cwd: repoRoot, env });

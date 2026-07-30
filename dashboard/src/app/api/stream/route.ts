@@ -171,10 +171,7 @@ export async function GET(request: NextRequest): Promise<Response> {
             send('conversation_update', {
               ts: new Date().toISOString(),
               taskId: conv.taskId,
-              sessionKeys: conv.sessionKeys,
-              stream: conv.stream,
-              recentEvents: conv.recentEvents,
-              openclawAvailable: conv.openclawAvailable,
+              rooms: conv.rooms,
             });
           })
           .catch(() => {
@@ -210,49 +207,36 @@ export async function GET(request: NextRequest): Promise<Response> {
 
       cleanupFns.push(() => clearInterval(tasksPollTimer));
 
-      // ─── Polling: session files (only when taskId provided) ────────────────
-
+      // ─── Polling: room signatures (only when taskId provided) ───────────────
       if (taskId) {
-        const sessionSigs = new Map<string, string | null>();
         const metaPath = `${store.paths.specsDir}/${taskId}.meta.json`;
         let lastMetaSig = readFileSignature(metaPath);
-
-        const refreshSessionSigs = (): boolean => {
-          try {
-            const filePaths = store.getTaskSessionFilePaths(taskId);
-            let changed = false;
-            const nextFilePathSet = new Set(filePaths);
-
-            for (const fp of Array.from(sessionSigs.keys())) {
-              if (!nextFilePathSet.has(fp)) {
-                sessionSigs.delete(fp);
-                changed = true;
+        let lastRoomSignature: string | undefined;
+        let roomSignaturePending = false;
+        const refreshRoomSignature = () => {
+          if (closed || roomSignaturePending) return;
+          roomSignaturePending = true;
+          store
+            .getTaskRoomSignature(taskId)
+            .then((signature) => {
+              if (lastRoomSignature !== undefined && signature !== lastRoomSignature) {
+                handleConversationChange();
               }
-            }
-
-            for (const fp of filePaths) {
-              const sig = readFileSignature(fp);
-              if (!sessionSigs.has(fp) || sessionSigs.get(fp) !== sig) {
-                sessionSigs.set(fp, sig);
-                changed = true;
-              }
-            }
-
-            return changed;
-          } catch {
-            return false;
-          }
+              lastRoomSignature = signature;
+            })
+            .catch(() => {
+              // ignore
+            })
+            .finally(() => {
+              roomSignaturePending = false;
+            });
         };
 
-        // Initialize without triggering update
-        refreshSessionSigs();
+        // Initialize without triggering update.
+        refreshRoomSignature();
 
-        const sessionPollTimer = setInterval(() => {
-          const changed = refreshSessionSigs();
-          if (changed) handleConversationChange();
-        }, 1_000);
-
-        cleanupFns.push(() => clearInterval(sessionPollTimer));
+        const roomPollTimer = setInterval(refreshRoomSignature, 1_000);
+        cleanupFns.push(() => clearInterval(roomPollTimer));
 
         const evidenceDir = `${store.paths.evidenceDir}/${taskId}`;
 
@@ -287,7 +271,6 @@ export async function GET(request: NextRequest): Promise<Response> {
 
           if (!changed) return;
           handleTaskDetailChange();
-          handleConversationChange();
         }, 1_000);
 
         cleanupFns.push(() => clearInterval(metaPollTimer));

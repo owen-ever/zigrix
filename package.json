@@ -16,7 +16,6 @@
   "keywords": [
     "zigrix",
     "cli",
-    "openclaw",
     "multi-agent",
     "agent-orchestration",
     "task-orchestration",
@@ -30,8 +29,6 @@
   "files": [
     "dist",
     "rules",
-    "skills",
-    "support/openclaw-versions.json",
     "examples",
     "README.md",
     "LICENSE"

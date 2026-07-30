@@ -14,7 +14,7 @@ function makeConfigWithOrchestrator() {
   config.agents.registry['orch-main'] = {
     label: 'orch-main',
     role: 'orchestrator',
-    runtime: 'openclaw',
+    runtime: 'claude',
     enabled: true,
     metadata: {},
   };
@@ -29,7 +29,7 @@ describe('agent registry mutations', () => {
     config = addAgent(config, {
       id: 'qa-main',
       role: 'qa',
-      runtime: 'openclaw-session',
+      runtime: 'claude',
       include: true,
     }).config;
 
@@ -59,7 +59,7 @@ describe('agent registry mutations', () => {
     config = addAgent(config, {
       id: 'fe-main',
       role: 'front',
-      runtime: 'openclaw',
+      runtime: 'claude',
       include: true,
     }).config;
     expect(config.agents.registry['fe-main'].role).toBe('frontend');
@@ -70,7 +70,7 @@ describe('agent registry mutations', () => {
     expect(() => addAgent(config, {
       id: 'bad-agent',
       role: 'wizard',
-      runtime: 'openclaw',
+      runtime: 'claude',
     })).toThrow(/must be one of/);
   });
 
@@ -87,14 +87,14 @@ describe('agent registry mutations', () => {
       let next = addAgent(loaded.config, {
         id: 'orch-main',
         role: 'orchestrator',
-        runtime: 'openclaw-session',
+        runtime: 'claude',
         include: true,
       }).config;
 
       next = addAgent(next, {
         id: 'front-main',
         role: 'frontend',
-        runtime: 'openclaw-session',
+        runtime: 'claude',
         include: true,
       }).config;
 

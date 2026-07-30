@@ -21,7 +21,7 @@ npm run size:baseline:update
 - Gate fields: `packageSize`, `unpackedSize`, `entryCount`
 - Pack contents policy:
   - forbidden prefixes must not appear in the tarball
-    - currently `dist/dashboard/node_modules/`
+    - currently `dist/dashboard/node_modules/`, `skills/`, and `support/openclaw-versions.json` (removed legacy assets stay out of the tarball permanently)
   - required paths must remain present in the tarball
     - currently `dist/dashboard/server.js`
 - Default tolerance: `1%` (absorbs minor lockfile/tar metadata variance while keeping a hard ceiling)

@@ -1,0 +1,10 @@
+.git
+.gjc
+node_modules
+dashboard/node_modules
+dist
+dashboard/.next
+coverage
+.scratch
+*.tgz
+.DS_Store

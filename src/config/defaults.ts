@@ -2,7 +2,6 @@ import path from 'node:path';
 import os from 'node:os';
 
 export const CONFIG_FILENAME = 'zigrix.config.json';
-export const LEGACY_DEFAULT_GATEWAY_URL = 'http://127.0.0.1:18789';
 
 export function expandTilde(input: string): string {
   const homeDir = os.homedir();
@@ -86,11 +85,6 @@ export function buildDefaultConfig(baseDir = resolveCanonicalConfigHome()) {
         placeholders: ['taskId', 'title', 'status', 'summary'],
         body: '## Final Report: {{taskId}}\n- title: {{title}}\n- status: {{status}}\n- summary: {{summary}}',
       },
-    },
-    openclaw: {
-      home: '',
-      binPath: null,
-      gatewayUrl: '',
     },
     runtime: {
       outputMode: 'text',

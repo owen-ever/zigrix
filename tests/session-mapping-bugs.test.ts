@@ -2,7 +2,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { describe, expect, it, beforeEach } from 'vitest';
+import { describe, expect, it, beforeEach, vi } from 'vitest';
+
+const supervisorMock = vi.hoisted(() => ({
+  client: { projectRoom: vi.fn(), steerRoom: vi.fn(), listRooms: vi.fn() },
+}));
+
+vi.mock('../dashboard/src/lib/supervisor-client.js', () => ({
+  SupervisorClientError: class SupervisorClientError extends Error {
+    constructor(public readonly code: string, message: string) { super(message); }
+  },
+  supervisorClient: supervisorMock.client,
+}));
 
 import { defaultConfig } from '../src/config/defaults.js';
 import { zigrixConfigSchema } from '../src/config/schema.js';
@@ -35,9 +46,9 @@ describe('registerWorker typed session mapping', () => {
       },
       agents: {
         registry: {
-          'orch-main': { label: 'orch-main', role: 'orchestrator', runtime: 'openclaw', enabled: true, metadata: {} },
-          'qa-main': { label: 'qa-main', role: 'qa', runtime: 'openclaw', enabled: true, metadata: {} },
-          'backend-main': { label: 'backend-main', role: 'backend', runtime: 'openclaw', enabled: true, metadata: {} },
+          'orch-main': { label: 'orch-main', role: 'orchestrator', runtime: 'codex', enabled: true, metadata: {} },
+          'qa-main': { label: 'qa-main', role: 'qa', runtime: 'claude', enabled: true, metadata: {} },
+          'backend-main': { label: 'backend-main', role: 'backend', runtime: 'codex', enabled: true, metadata: {} },
         },
         orchestration: {
           participants: ['orch-main', 'qa-main', 'backend-main'],
@@ -248,221 +259,59 @@ describe('registerWorker typed session mapping', () => {
   });
 });
 
-// ─── Bug 1 & 3: Dashboard store tests (readAgentIds + resolveSessionIdMap) ──
+// ─── Dashboard store room change signature (IPC-only) ─────────────────────────
 
-// These test the createZigrixStore which reads from the filesystem.
-// We create a minimal zigrix home dir structure to test.
-
-describe('createZigrixStore: readAgentIds with nested registry', () => {
+describe('createZigrixStore: task room signature', () => {
   let tmpZigrixHome: string;
 
   beforeEach(() => {
-    tmpZigrixHome = fs.mkdtempSync(path.join(os.tmpdir(), 'zigrix-store-test-'));
-  });
-
-  it('reads agent IDs from agents.registry (new config structure)', async () => {
-    const config = {
-      agents: {
-        registry: {
-          'orch-main': { label: 'orch-main', role: 'orchestrator' },
-          'backend-main': { label: 'backend-main', role: 'backend' },
-          'qa-main': { label: 'qa-main', role: 'qa' },
-        },
-        orchestration: {
-          participants: ['orch-main', 'backend-main', 'qa-main'],
-          orchestratorId: 'orch-main',
-        },
-      },
-    };
+    supervisorMock.client.listRooms.mockReset();
+    tmpZigrixHome = fs.mkdtempSync(path.join(os.tmpdir(), 'zigrix-room-watch-'));
     fs.writeFileSync(
       path.join(tmpZigrixHome, 'zigrix.config.json'),
-      JSON.stringify(config),
-    );
-    // Create minimal required files
-    fs.writeFileSync(path.join(tmpZigrixHome, 'index.json'), '{}');
-    fs.writeFileSync(path.join(tmpZigrixHome, 'tasks.jsonl'), '');
-
-    // Import and test via the store
-    const { createZigrixStore } = await import('../dashboard/src/lib/zigrix-store.js');
-    const store = createZigrixStore({
-      zigrixHome: tmpZigrixHome,
-      agentsStateDir: path.join(tmpZigrixHome, 'agents'),
-    });
-    const overview = store.loadOverview();
-    // The store should work without errors (agent IDs are used internally)
-    expect(overview).toBeTruthy();
-    expect(overview.generatedAt).toBeTruthy();
-  });
-
-  it('reads agent IDs from flat agents map (legacy config structure)', async () => {
-    const config = {
-      agents: {
-        'orch-main': { label: 'orch-main', role: 'orchestrator' },
-        'backend-main': { label: 'backend-main', role: 'backend' },
-      },
-    };
-    fs.writeFileSync(
-      path.join(tmpZigrixHome, 'zigrix.config.json'),
-      JSON.stringify(config),
+      JSON.stringify({
+        agents: {
+          registry: {
+            'orch-main': { label: 'orch-main', role: 'orchestrator', runtime: 'codex' },
+            'qa-main': { label: 'qa-main', role: 'qa', runtime: 'claude' },
+          },
+          orchestration: { participants: ['orch-main', 'qa-main'], orchestratorId: 'orch-main' },
+        },
+      }),
     );
     fs.writeFileSync(path.join(tmpZigrixHome, 'index.json'), '{}');
     fs.writeFileSync(path.join(tmpZigrixHome, 'tasks.jsonl'), '');
-
-    const { createZigrixStore } = await import('../dashboard/src/lib/zigrix-store.js');
-    const store = createZigrixStore({
-      zigrixHome: tmpZigrixHome,
-      agentsStateDir: path.join(tmpZigrixHome, 'agents'),
-    });
-    const overview = store.loadOverview();
-    expect(overview).toBeTruthy();
-  });
-});
-
-describe('resolveSessionIdMap: deleted session file fallback', () => {
-  let tmpZigrixHome: string;
-  let tmpAgentsDir: string;
-
-  beforeEach(() => {
-    tmpZigrixHome = fs.mkdtempSync(path.join(os.tmpdir(), 'zigrix-deleted-sessions-'));
-    tmpAgentsDir = path.join(tmpZigrixHome, 'agents');
   });
 
-  it('resolves sessionId from deleted session files when sessions.json lacks entry', async () => {
-    const agentId = 'backend-main';
-    const sessionId = 'deleted-sess-abc';
-    const sessionKey = `agent:${agentId}:subagent:${sessionId}`;
-
-    // Set up agent sessions directory with empty sessions.json
-    const sessionsDir = path.join(tmpAgentsDir, agentId, 'sessions');
-    fs.mkdirSync(sessionsDir, { recursive: true });
-    fs.writeFileSync(path.join(sessionsDir, 'sessions.json'), '{}');
-
-    // Create a deleted session file
-    const deletedFileName = `${sessionId}.jsonl.deleted.2026-03-23T12:00:00Z`;
-    fs.writeFileSync(path.join(sessionsDir, deletedFileName), '');
-
-    // Create a minimal zigrix config and task structure
-    const config = {
-      agents: {
-        registry: {
-          [agentId]: { label: agentId, role: 'backend' },
-        },
-        orchestration: { participants: [agentId], orchestratorId: 'orch-main' },
-      },
-    };
-    fs.writeFileSync(
-      path.join(tmpZigrixHome, 'zigrix.config.json'),
-      JSON.stringify(config),
-    );
-
-    // Create tasks dir, events, index, evidence
-    const tasksDir = path.join(tmpZigrixHome, 'tasks');
-    const evidenceDir = path.join(tmpZigrixHome, 'evidence');
-    fs.mkdirSync(tasksDir, { recursive: true });
-    fs.mkdirSync(evidenceDir, { recursive: true });
-    fs.writeFileSync(path.join(tmpZigrixHome, 'index.json'), '{}');
-
-    const taskId = 'TEST-001';
-    // Create meta.json with the session key
-    const meta = {
-      taskId,
-      status: 'IN_PROGRESS',
-      workerSessions: {
-        [agentId]: {
-          sessionKey,
-          sessionId: null,  // This is the bug scenario - sessionId is null
-          status: 'dispatched',
-        },
-      },
-    };
-    fs.writeFileSync(
-      path.join(tasksDir, `${taskId}.meta.json`),
-      JSON.stringify(meta),
-    );
-
-    // Create events referencing the task
-    const event = {
-      ts: new Date().toISOString(),
-      event: 'worker_dispatched',
-      taskId,
-      targetAgent: agentId,
-      sessionKey,
-    };
-    fs.writeFileSync(
-      path.join(tmpZigrixHome, 'tasks.jsonl'),
-      JSON.stringify(event) + '\n',
-    );
+  it('builds a deterministic room-ordered signature from IPC room listings only', async () => {
+    supervisorMock.client.listRooms.mockResolvedValue([
+      { roomId: 'room-b', taskId: 'TASK-1', leaseEpoch: 1, eventCount: 3, steerCount: 1 },
+      { roomId: 'room-a', taskId: 'TASK-1', leaseEpoch: 2, eventCount: 5, steerCount: 0 },
+    ]);
 
     const { createZigrixStore } = await import('../dashboard/src/lib/zigrix-store.js');
-    const store = createZigrixStore({
-      zigrixHome: tmpZigrixHome,
-      agentsStateDir: tmpAgentsDir,
-    });
+    const store = createZigrixStore({ zigrixHome: tmpZigrixHome });
+    const first = await store.getTaskRoomSignature('TASK-1');
+    const second = await store.getTaskRoomSignature('TASK-1');
 
-    const conversation = await store.loadTaskConversation(taskId);
-    expect(conversation).toBeTruthy();
-    expect(conversation.sessionKeys).toContain(sessionKey);
-    // The conversation should have resolved sessionId from deleted files
-    // (it won't have messages since the deleted file is empty, but it should not error)
-    expect(conversation.taskId).toBe(taskId);
+    expect(first).toContain('room-a');
+    expect(first).toContain('room-b');
+    expect(second).toBe(first);
+    expect(supervisorMock.client.listRooms).toHaveBeenCalledWith({ taskId: 'TASK-1' });
+
+    supervisorMock.client.listRooms.mockResolvedValue([
+      { roomId: 'room-b', taskId: 'TASK-1', leaseEpoch: 1, eventCount: 4, steerCount: 1 },
+      { roomId: 'room-a', taskId: 'TASK-1', leaseEpoch: 2, eventCount: 5, steerCount: 0 },
+    ]);
+    expect(await store.getTaskRoomSignature('TASK-1')).not.toBe(first);
   });
 
-  it('resolves sessionId from active session file as well', async () => {
-    const agentId = 'orch-main';
-    const sessionId = 'active-sess-xyz';
-    const sessionKey = `agent:${agentId}:subagent:${sessionId}`;
-
-    const sessionsDir = path.join(tmpAgentsDir, agentId, 'sessions');
-    fs.mkdirSync(sessionsDir, { recursive: true });
-    fs.writeFileSync(path.join(sessionsDir, 'sessions.json'), '{}');
-
-    // Create an active session file
-    fs.writeFileSync(path.join(sessionsDir, `${sessionId}.jsonl`), '');
-
-    const config = {
-      agents: {
-        registry: {
-          [agentId]: { label: agentId, role: 'orchestrator' },
-        },
-        orchestration: { participants: [agentId], orchestratorId: agentId },
-      },
-    };
-    fs.writeFileSync(
-      path.join(tmpZigrixHome, 'zigrix.config.json'),
-      JSON.stringify(config),
-    );
-
-    const tasksDir = path.join(tmpZigrixHome, 'tasks');
-    const evidenceDir = path.join(tmpZigrixHome, 'evidence');
-    fs.mkdirSync(tasksDir, { recursive: true });
-    fs.mkdirSync(evidenceDir, { recursive: true });
-    fs.writeFileSync(path.join(tmpZigrixHome, 'index.json'), '{}');
-
-    const taskId = 'TEST-002';
-    const meta = {
-      taskId,
-      status: 'IN_PROGRESS',
-      workerSessions: {
-        [agentId]: { sessionKey, sessionId: null, status: 'dispatched' },
-      },
-    };
-    fs.writeFileSync(
-      path.join(tasksDir, `${taskId}.meta.json`),
-      JSON.stringify(meta),
-    );
-    fs.writeFileSync(
-      path.join(tmpZigrixHome, 'tasks.jsonl'),
-      JSON.stringify({ ts: new Date().toISOString(), event: 'worker_dispatched', taskId, targetAgent: agentId, sessionKey }) + '\n',
-    );
+  it('returns a stable empty signature when the task has no rooms', async () => {
+    supervisorMock.client.listRooms.mockResolvedValue([]);
 
     const { createZigrixStore } = await import('../dashboard/src/lib/zigrix-store.js');
-    const store = createZigrixStore({
-      zigrixHome: tmpZigrixHome,
-      agentsStateDir: tmpAgentsDir,
-    });
+    const store = createZigrixStore({ zigrixHome: tmpZigrixHome });
 
-    const conversation = await store.loadTaskConversation(taskId);
-    expect(conversation).toBeTruthy();
-    expect(conversation.sessionKeys).toContain(sessionKey);
+    expect(await store.getTaskRoomSignature('TASK-1')).toBe(await store.getTaskRoomSignature('TASK-1'));
   });
 });

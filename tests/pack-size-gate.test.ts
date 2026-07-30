@@ -77,7 +77,15 @@ describe('pack-size-gate', () => {
     ]);
     expect(evaluatePackContents(files, ['dist/dashboard/node_modules/']).pass).toBe(false);
   });
+  it('forbids legacy skill-pack assets', () => {
+    const files = ['dist/index.js', 'skills/oz/SKILL.md', 'support/openclaw-versions.json'];
 
+    expect(findForbiddenPackPaths(files, ['skills/', 'support/openclaw-versions.json'])).toEqual([
+      'skills/oz/SKILL.md',
+      'support/openclaw-versions.json',
+    ]);
+    expect(evaluatePackContents(files, ['skills/', 'support/openclaw-versions.json']).pass).toBe(false);
+  });
   it('requires essential pack paths such as dist/dashboard/server.js', () => {
     const files = ['dist/index.js', 'dist/dashboard/server.js'];
 
@@ -106,7 +114,13 @@ describe('pack-size-gate', () => {
     expect(baseline.generatedAt).toBeUndefined();
     expect(baseline.description).toContain('npm pack --dry-run --json --ignore-scripts');
     expect(baseline.tolerancePercent).toBeGreaterThanOrEqual(0);
-    expect(baseline.forbiddenPrefixes).toContain('dist/dashboard/node_modules/');
+    expect(baseline.forbiddenPrefixes).toEqual(
+      expect.arrayContaining([
+        'dist/dashboard/node_modules/',
+        'skills/',
+        'support/openclaw-versions.json',
+      ]),
+    );
     expect(baseline.requiredPaths).toContain('dist/dashboard/server.js');
     expect(baseline.metrics.packageSize).toBeGreaterThan(0);
     expect(baseline.metrics.unpackedSize).toBeGreaterThan(0);

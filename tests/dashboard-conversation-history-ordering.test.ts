@@ -1,4 +1,15 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+const supervisor = vi.hoisted(() => {
+  class SupervisorClientError extends Error {
+    constructor(public readonly code: string, message: string) { super(message); }
+  }
+  return { SupervisorClientError, client: { projectRoom: vi.fn(), steerRoom: vi.fn(), listRooms: vi.fn() } };
+});
+
+vi.mock('../dashboard/src/lib/supervisor-client.js', () => ({
+  SupervisorClientError: supervisor.SupervisorClientError,
+  supervisorClient: supervisor.client,
+}));
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -16,8 +27,8 @@ function createHome() {
   const config = {
     agents: {
       registry: {
-        'orch-main': { label: 'orch-main', role: 'orchestrator' },
-        'backend-main': { label: 'backend-main', role: 'backend' },
+        'orch-main': { label: 'orch-main', role: 'orchestrator', runtime: 'claude' },
+        'backend-main': { label: 'backend-main', role: 'backend', runtime: 'claude' },
       },
       orchestration: {
         participants: ['orch-main', 'backend-main'],
@@ -47,162 +58,76 @@ function writeEvents(zigrixHome: string, events: Record<string, unknown>[]) {
   );
 }
 
-function writeDeletedSession(
-  agentsDir: string,
-  agentId: string,
-  sessionId: string,
-  fileSuffix: string,
-  lines: Record<string, unknown>[],
-) {
-  const sessionsDir = path.join(agentsDir, agentId, 'sessions');
-  fs.mkdirSync(sessionsDir, { recursive: true });
-  fs.writeFileSync(path.join(sessionsDir, 'sessions.json'), '{}');
-
-  const deletedPath = path.join(sessionsDir, `${sessionId}.jsonl.deleted.${fileSuffix}`);
-  fs.writeFileSync(deletedPath, lines.map((line) => JSON.stringify(line)).join('\n') + '\n');
-  return deletedPath;
+function writeRoomManifest(zigrixHome: string, roomId: string, taskId: string) {
+  const roomDir = path.join(zigrixHome, 'rooms', roomId);
+  fs.mkdirSync(roomDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(roomDir, 'manifest.json'),
+    `${JSON.stringify({ schemaVersion: 1, roomId, taskId, leaseEpoch: 1 })}\n`,
+  );
 }
 
-function makeMessage(timestamp: number, text: string) {
-  return {
-    type: 'message',
-    timestamp,
-    message: {
-      role: 'assistant',
-      content: [{ type: 'text', text }],
-    },
-  };
-}
-
-describe('dashboard conversation history ordering', () => {
+describe('dashboard native room conversation history ordering', () => {
   let home: ReturnType<typeof createHome>;
 
   beforeEach(() => {
+    vi.resetAllMocks();
     home = createHome();
   });
 
-  it('prefers full local session history over partial gateway history for ordering', async () => {
+  it('returns task rooms by roomId while preserving projected event and steer order', async () => {
     const taskId = 'DEV-CONV-001';
-    const orchestratorSessionId = 'orch-session-1';
-    const backendSessionId = 'backend-session-1';
-    const orchestratorSessionKey = `agent:orch-main:subagent:${orchestratorSessionId}`;
-    const backendSessionKey = `agent:backend-main:subagent:${backendSessionId}`;
-
-    writeDeletedSession(home.agentsDir, 'orch-main', orchestratorSessionId, '2026-04-11T05:00:00Z', [
-      makeMessage(1000, 'orch earliest'),
-      makeMessage(1100, 'orch planning'),
-    ]);
-    writeDeletedSession(home.agentsDir, 'backend-main', backendSessionId, '2026-04-11T05:10:00Z', [
-      makeMessage(2000, 'backend start'),
+    writeRoomManifest(home.zigrixHome, 'room-b', taskId);
+    writeRoomManifest(home.zigrixHome, 'room-a', taskId);
+    supervisor.client.listRooms.mockResolvedValue([
+      { roomId: 'room-b', taskId, leaseEpoch: 1, eventCount: 2, steerCount: 2 },
+      { roomId: 'room-a', taskId, leaseEpoch: 1, eventCount: 2, steerCount: 2 },
     ]);
 
-    writeTaskMeta(home.tasksDir, taskId, {
-      title: 'Conversation ordering task',
-      scale: 'normal',
-      status: 'REPORTED',
-      orchestratorId: 'orch-main',
-      orchestratorSessionKey,
-      workerSessions: {
-        'backend-main': {
-          sessionKey: backendSessionKey,
-          status: 'done',
-        },
-      },
-    });
-
-    writeEvents(home.zigrixHome, [
-      {
-        ts: '2026-04-11T05:00:00.000Z',
-        event: 'task_created',
-        taskId,
-        actor: 'orch-main',
-        payload: { title: 'Conversation ordering task', scale: 'normal' },
-      },
-      {
-        ts: '2026-04-11T05:10:00.000Z',
-        event: 'worker_done',
-        taskId,
-        actor: 'backend-main',
-        sessionKey: backendSessionKey,
-        targetAgent: 'backend-main',
-      },
-    ]);
+    supervisor.client.projectRoom.mockImplementation(async ({ roomId }: { roomId: string }) => ({
+      roomId,
+      taskId,
+      leaseEpoch: 1,
+      events: [
+        { roomId, taskId, seq: 1, leaseEpoch: 1, phase: 'ROOM_CREATED', timestamp: '2026-04-11T05:00:00.000Z' },
+        { roomId, taskId, seq: 2, leaseEpoch: 1, phase: 'RUNNING', timestamp: '2026-04-11T05:01:00.000Z' },
+      ],
+      steers: [
+        { roomId, steerId: `${roomId}-steer-1`, seq: 1, status: 'queued', transport: 'claude', recipient: 'claude:backend-main', kind: 'input' },
+        { roomId, steerId: `${roomId}-steer-2`, seq: 2, status: 'delivered', transport: 'claude', recipient: 'claude:backend-main', kind: 'interrupt' },
+      ],
+    }));
 
     const { createZigrixStore } = await import('../dashboard/src/lib/zigrix-store.js');
-    const store = createZigrixStore({
-      zigrixHome: home.zigrixHome,
-      agentsStateDir: home.agentsDir,
-      invokeTool: async (_tool, args) => {
-        if (String(args.sessionKey || '') === orchestratorSessionKey) {
-          return {
-            messages: [
-              {
-                role: 'assistant',
-                timestamp: 9999,
-                content: [{ type: 'text', text: 'orch recent tail only' }],
-              },
-            ],
-          };
-        }
-        throw new Error('gateway unavailable');
-      },
-    });
+    const conversation = await createZigrixStore({ zigrixHome: home.zigrixHome }).loadTaskConversation(taskId);
 
-    const conversation = await store.loadTaskConversation(taskId);
-
-    expect(conversation.stream).toHaveLength(3);
-    expect(conversation.stream[0]?.sessionKey).toBe(orchestratorSessionKey);
-    expect(conversation.stream[0]?.timestamp).toBe(1000);
-    expect(conversation.stream[1]?.timestamp).toBe(1100);
-    expect(conversation.stream[2]?.sessionKey).toBe(backendSessionKey);
+    expect(conversation.rooms.map((room) => room.roomId)).toEqual(['room-a', 'room-b']);
+    expect(conversation.rooms[0]?.events.map((event) => event.seq)).toEqual([1, 2]);
+    expect(conversation.rooms[0]?.steers.map((steer) => steer.seq)).toEqual([1, 2]);
   });
 
-  it('does not hard-truncate selected-task conversation to 200 messages when local history is available', async () => {
+  it('passes through more than 200 projected room events without truncation', async () => {
     const taskId = 'DEV-CONV-002';
-    const orchestratorSessionId = 'orch-session-200';
-    const orchestratorSessionKey = `agent:orch-main:subagent:${orchestratorSessionId}`;
-
-    const lines = Array.from({ length: 240 }, (_, index) =>
-      makeMessage(index + 1, `orch message ${index + 1}`),
-    );
-    writeDeletedSession(home.agentsDir, 'orch-main', orchestratorSessionId, '2026-04-11T06:00:00Z', lines);
-
-    writeTaskMeta(home.tasksDir, taskId, {
-      title: 'Long conversation task',
-      scale: 'normal',
-      status: 'REPORTED',
-      orchestratorId: 'orch-main',
-      orchestratorSessionKey,
-    });
-
-    writeEvents(home.zigrixHome, [
-      {
-        ts: '2026-04-11T06:00:00.000Z',
-        event: 'task_created',
-        taskId,
-        actor: 'orch-main',
-        payload: { title: 'Long conversation task', scale: 'normal' },
-      },
+    const roomId = 'room-long-history';
+    writeRoomManifest(home.zigrixHome, roomId, taskId);
+    supervisor.client.listRooms.mockResolvedValue([
+      { roomId, taskId, leaseEpoch: 1, eventCount: 240, steerCount: 0 },
     ]);
+    const events = Array.from({ length: 240 }, (_, index) => ({
+      roomId,
+      taskId,
+      seq: index + 1,
+      leaseEpoch: 1,
+      phase: 'RUNNING',
+      timestamp: new Date(Date.parse('2026-04-11T06:00:00.000Z') + index * 1_000).toISOString(),
+    }));
+    supervisor.client.projectRoom.mockResolvedValue({ roomId, taskId, leaseEpoch: 1, events, steers: [] });
 
     const { createZigrixStore } = await import('../dashboard/src/lib/zigrix-store.js');
-    const store = createZigrixStore({
-      zigrixHome: home.zigrixHome,
-      agentsStateDir: home.agentsDir,
-      sessionsHistoryLimit: 200,
-      invokeTool: async () => ({
-        messages: Array.from({ length: 20 }, (_, index) => ({
-          role: 'assistant',
-          timestamp: 10000 + index,
-          content: [{ type: 'text', text: `gateway tail ${index + 1}` }],
-        })),
-      }),
-    });
+    const conversation = await createZigrixStore({ zigrixHome: home.zigrixHome }).loadTaskConversation(taskId);
 
-    const conversation = await store.loadTaskConversation(taskId);
-
-    expect(conversation.stream).toHaveLength(240);
-    expect(conversation.stream[0]?.timestamp).toBe(1);
-    expect(conversation.stream.at(-1)?.timestamp).toBe(240);
+    expect(conversation.rooms).toHaveLength(1);
+    expect(conversation.rooms[0]?.events).toHaveLength(240);
+    expect(conversation.rooms[0]?.events.map((event) => event.seq)).toEqual(events.map((event) => event.seq));
   });
 });

@@ -7,18 +7,7 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 export HOME="$TMP_DIR/home"
-export OPENCLAW_HOME="$HOME/.openclaw"
-mkdir -p "$HOME" "$OPENCLAW_HOME"
-cat > "$OPENCLAW_HOME/openclaw.json" <<'EOF'
-{
-  "agents": {
-    "list": [
-      { "id": "orch-main", "name": "orch-main", "identity": { "theme": "Orchestrator Agent" } },
-      { "id": "qa-main", "name": "qa-main", "identity": { "theme": "QA Agent" } }
-    ]
-  }
-}
-EOF
+mkdir -p "$HOME"
 
 echo "1. version"
 node dist/index.js --version
@@ -46,7 +35,7 @@ echo "7. report render"
 node dist/index.js report render --task-id "$TASK_ID" --json
 
 echo "8. agent add"
-node dist/index.js agent add --id smoke-agent --role qa --runtime test --include --json
+node dist/index.js agent add --id smoke-agent --role qa --runtime claude --include --json
 
 echo "9. rule validate"
 node dist/index.js rule validate --json

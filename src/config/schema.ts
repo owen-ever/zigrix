@@ -29,7 +29,7 @@ const roleSchema = z
 const agentSchema = z.object({
   label: z.string().min(1),
   role: roleSchema,
-  runtime: z.string().min(1),
+  runtime: z.enum(['codex', 'claude']),
   enabled: z.boolean().default(true),
   metadata: z.record(z.string(), z.unknown()).default({}),
 });
@@ -227,18 +227,11 @@ export const zigrixConfigSchema = z.object({
     workerPrompt: templateSchema,
     finalReport: templateSchema,
   }),
-  openclaw: z
-    .object({
-      home: z.string().default(''),
-      binPath: z.string().nullable().default(null),
-      gatewayUrl: z.string().default(''),
-    })
-    .default({ home: '', binPath: null, gatewayUrl: '' }),
   runtime: z.object({
     outputMode: z.enum(['text', 'json']),
     jsonIndent: z.number().int().min(0).max(8),
   }),
-});
+}).strict();
 
 export type ZigrixConfig = z.infer<typeof zigrixConfigSchema>;
 
@@ -246,7 +239,7 @@ export const zigrixConfigJsonSchema = {
   $schema: 'https://json-schema.org/draft/2020-12/schema',
   title: 'ZigrixConfig',
   type: 'object',
-  required: ['paths', 'workspace', 'agents', 'rules', 'templates', 'openclaw', 'runtime'],
+  required: ['paths', 'workspace', 'agents', 'rules', 'templates', 'runtime'],
   properties: {
     paths: {
       type: 'object',
@@ -291,7 +284,7 @@ export const zigrixConfigJsonSchema = {
             properties: {
               label: { type: 'string' },
               role: { type: 'string', enum: [...STANDARD_AGENT_ROLES] },
-              runtime: { type: 'string' },
+              runtime: { type: 'string', enum: ['codex', 'claude'] },
               enabled: { type: 'boolean' },
               metadata: { type: 'object' },
             },
@@ -362,15 +355,6 @@ export const zigrixConfigJsonSchema = {
       additionalProperties: false,
     },
     templates: { type: 'object' },
-    openclaw: {
-      type: 'object',
-      properties: {
-        home: { type: 'string' },
-        binPath: { type: ['string', 'null'] },
-        gatewayUrl: { type: 'string' },
-      },
-      additionalProperties: false,
-    },
     runtime: { type: 'object' },
   },
   additionalProperties: false,

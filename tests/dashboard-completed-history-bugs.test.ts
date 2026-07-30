@@ -1,4 +1,16 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const supervisor = vi.hoisted(() => {
+  class SupervisorClientError extends Error {
+    constructor(public readonly code: string, message: string) { super(message); }
+  }
+  return { SupervisorClientError, client: { listRooms: vi.fn(), projectRoom: vi.fn(), steerRoom: vi.fn() } };
+});
+
+vi.mock('../dashboard/src/lib/supervisor-client.js', () => ({
+  SupervisorClientError: supervisor.SupervisorClientError,
+  supervisorClient: supervisor.client,
+}));
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -52,90 +64,58 @@ function writeEvents(zigrixHome: string, events: Record<string, unknown>[]) {
   );
 }
 
-function writeDeletedSession(
-  agentsDir: string,
-  agentId: string,
-  sessionId: string,
-  fileSuffix: string,
-  lines: Record<string, unknown>[],
-) {
-  const sessionsDir = path.join(agentsDir, agentId, 'sessions');
-  fs.mkdirSync(sessionsDir, { recursive: true });
-  fs.writeFileSync(path.join(sessionsDir, 'sessions.json'), '{}');
-
-  const deletedPath = path.join(sessionsDir, `${sessionId}.jsonl.deleted.${fileSuffix}`);
-  fs.writeFileSync(deletedPath, lines.map((line) => JSON.stringify(line)).join('\n') + '\n');
-  return deletedPath;
-}
 
 describe('dashboard completed-task behavior regressions', () => {
   let home: ReturnType<typeof createHome>;
 
   beforeEach(() => {
+    vi.resetAllMocks();
     home = createHome();
   });
 
-  it('loads completed task conversation from deleted session files and exposes deleted paths', async () => {
+  it('loads completed task conversation from native room projections', async () => {
     const taskId = 'DEV-TEST-001';
-    const sessionId = 'deleted-session-1';
-    const sessionKey = `agent:backend-main:subagent:${sessionId}`;
-
-    const deletedPath = writeDeletedSession(home.agentsDir, 'backend-main', sessionId, '2026-03-25T01:00:00Z', [
-      {
-        type: 'message',
-        timestamp: 1,
-        message: {
-          role: 'assistant',
-          content: [{ type: 'text', text: 'completed report from deleted file' }],
-        },
-      },
-    ]);
 
     writeTaskMeta(home.tasksDir, taskId, {
-      title: 'Completed task with deleted session',
+      title: 'Completed task with rooms',
       scale: 'normal',
       status: 'REPORTED',
-      workerSessions: {
-        'backend-main': {
-          sessionKey,
-          sessionId: null,
-          status: 'done',
-        },
-      },
     });
-
     writeEvents(home.zigrixHome, [
       {
         ts: '2026-03-25T01:00:00.000Z',
         event: 'task_created',
         taskId,
         actor: 'orch-main',
-        payload: { title: 'Completed task with deleted session', scale: 'normal' },
+        payload: { title: 'Completed task with rooms', scale: 'normal' },
       },
-      {
-        ts: '2026-03-25T01:30:00.000Z',
-        event: 'reported',
-        taskId,
-        actor: 'orch-main',
-      },
+      { ts: '2026-03-25T01:30:00.000Z', event: 'reported', taskId, actor: 'orch-main' },
     ]);
 
+    supervisor.client.listRooms.mockResolvedValue([
+      { roomId: 'room-b', taskId, leaseEpoch: 1, eventCount: 1, steerCount: 0 },
+      { roomId: 'room-a', taskId, leaseEpoch: 1, eventCount: 1, steerCount: 0 },
+    ]);
+    supervisor.client.projectRoom.mockImplementation(async ({ roomId }: { roomId: string }) => ({
+      roomId,
+      taskId,
+      leaseEpoch: 1,
+      events: [{ roomId, taskId, seq: 1, leaseEpoch: 1, phase: 'ROOM_CREATED', timestamp: '2026-03-25T01:00:00.000Z' }],
+      steers: [],
+    }));
+
     const { createZigrixStore } = await import('../dashboard/src/lib/zigrix-store.js');
-    const store = createZigrixStore({
-      zigrixHome: home.zigrixHome,
-      agentsStateDir: home.agentsDir,
-      invokeTool: async () => {
-        throw new Error('gateway unavailable');
-      },
-    });
+    const store = createZigrixStore({ zigrixHome: home.zigrixHome });
 
     const conversation = await store.loadTaskConversation(taskId);
-    const filePaths = store.getTaskSessionFilePaths(taskId);
+    const signature = await store.getTaskRoomSignature(taskId);
 
-    expect(conversation.openclawAvailable).toBe(true);
-    expect(conversation.stream.length).toBeGreaterThan(0);
-    expect(conversation.stream[0]?.sessionKey).toBe(sessionKey);
-    expect(filePaths).toContain(deletedPath);
+    expect(conversation.taskId).toBe(taskId);
+    expect(conversation.rooms.map((room) => room.roomId)).toEqual(['room-a', 'room-b']);
+    expect(conversation.rooms[0]?.events[0]?.phase).toBe('ROOM_CREATED');
+    expect(supervisor.client.listRooms).toHaveBeenCalledWith({ taskId });
+    expect(signature).toBe('room-a:1:1:0|room-b:1:1:0');
+    expect(supervisor.client.projectRoom).toHaveBeenCalledTimes(2);
   });
 
   it('propagates completed task title from history/meta into dashboard list mapping', async () => {
@@ -230,77 +210,27 @@ describe('dashboard completed-task behavior regressions', () => {
     expect(mappedRow?.scale).toBe('large');
   });
 
-  it('keeps conversation available when gateway fails but at least one local fallback succeeds', async () => {
+  it('rejects conversation loading when the native supervisor is unavailable instead of fabricating data', async () => {
     const taskId = 'DEV-TEST-004';
-    const fallbackSessionId = 'fallback-session';
-    const missingSessionId = 'missing-session';
-    const fallbackSessionKey = `agent:backend-main:subagent:${fallbackSessionId}`;
-    const missingSessionKey = `agent:qa-main:subagent:${missingSessionId}`;
-
-    writeDeletedSession(home.agentsDir, 'backend-main', fallbackSessionId, '2026-03-25T04:00:00Z', [
-      {
-        type: 'message',
-        timestamp: 2,
-        message: {
-          role: 'assistant',
-          content: [{ type: 'text', text: 'fallback content survives gateway failure' }],
-        },
-      },
-    ]);
-
-    const qaSessionsDir = path.join(home.agentsDir, 'qa-main', 'sessions');
-    fs.mkdirSync(qaSessionsDir, { recursive: true });
-    fs.writeFileSync(path.join(qaSessionsDir, 'sessions.json'), '{}');
 
     writeTaskMeta(home.tasksDir, taskId, {
-      title: 'Mixed fallback task',
+      title: 'Supervisor outage task',
       scale: 'normal',
       status: 'REPORTED',
-      workerSessions: {
-        'backend-main': { sessionKey: fallbackSessionKey, sessionId: null, status: 'done' },
-        'qa-main': { sessionKey: missingSessionKey, sessionId: null, status: 'done' },
-      },
     });
-
     writeEvents(home.zigrixHome, [
-      {
-        ts: '2026-03-25T04:00:00.000Z',
-        event: 'task_created',
-        taskId,
-        actor: 'orch-main',
-        payload: { title: 'Mixed fallback task', scale: 'normal' },
-      },
-      {
-        ts: '2026-03-25T04:20:00.000Z',
-        event: 'reported',
-        taskId,
-        actor: 'orch-main',
-      },
+      { ts: '2026-03-25T04:00:00.000Z', event: 'task_created', taskId, actor: 'orch-main' },
+      { ts: '2026-03-25T04:20:00.000Z', event: 'reported', taskId, actor: 'orch-main' },
     ]);
 
-    const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    supervisor.client.listRooms.mockRejectedValue(
+      new supervisor.SupervisorClientError('supervisor_unavailable', 'Native supervisor IPC is not configured'),
+    );
 
     const { createZigrixStore } = await import('../dashboard/src/lib/zigrix-store.js');
-    const store = createZigrixStore({
-      zigrixHome: home.zigrixHome,
-      agentsStateDir: home.agentsDir,
-      invokeTool: async (_tool, args) => {
-        const key = String(args.sessionKey || '');
-        if (key === missingSessionKey) {
-          await sleep(30);
-        }
-        throw new Error(`gateway unavailable for ${key}`);
-      },
-    });
+    const store = createZigrixStore({ zigrixHome: home.zigrixHome });
 
-    const conversation = await store.loadTaskConversation(taskId);
-    const fallbackSession = conversation.sessions.find((session) => session.sessionKey === fallbackSessionKey);
-    const missingSession = conversation.sessions.find((session) => session.sessionKey === missingSessionKey);
-
-    expect(fallbackSession?.ok).toBe(true);
-    expect(missingSession?.ok).toBe(false);
-    expect(conversation.stream.length).toBeGreaterThan(0);
-    expect(conversation.openclawAvailable).toBe(true);
+    await expect(store.loadTaskConversation(taskId)).rejects.toMatchObject({ code: 'supervisor_unavailable' });
   });
 
   it('returns full selected-task events without 50-item truncation', async () => {
@@ -334,5 +264,104 @@ describe('dashboard completed-task behavior regressions', () => {
     expect(detail.task.events).toHaveLength(120);
     expect(detail.task.events[0]?.event).toBe('event_119');
     expect(detail.task.events[119]?.event).toBe('event_0');
+  });
+  it('maps canonical approved submissions and merged evidence into completed dashboard state', async () => {
+    const taskId = 'DEV-TEST-006';
+    const submissionId = 'qa-unit-1-1';
+
+    writeTaskMeta(home.tasksDir, taskId, {
+      schemaVersion: 2,
+      title: 'Canonical evidence dashboard task',
+      scale: 'normal',
+      status: 'REPORTED',
+      revision: 8,
+      orchestrator: {
+        agentId: 'orch-main',
+        sessionKey: 'agent:orch-main:subagent:dashboard-e2e',
+        sessionId: 'dashboard-e2e',
+        bindingEpoch: 1,
+      },
+      units: [
+        {
+          id: 'qa-unit',
+          title: 'Verify canonical evidence',
+          owner: 'qa-main',
+          state: 'DONE',
+          currentAssignmentEpoch: 1,
+          assignments: [
+            {
+              epoch: 1,
+              agentId: 'qa-main',
+              state: 'ACTIVE',
+              sessionKey: 'agent:qa-main:subagent:dashboard-qa',
+              sessionId: 'dashboard-qa',
+              runId: 'dashboard-qa-run',
+            },
+          ],
+          submissions: [
+            {
+              id: submissionId,
+              decision: { kind: 'APPROVED', at: '2026-07-13T08:00:00.000Z' },
+            },
+          ],
+          acceptedSubmissionId: submissionId,
+        },
+      ],
+    });
+    writeEvents(home.zigrixHome, [
+      {
+        ts: '2026-07-13T07:59:00.000Z',
+        event: 'CREATE_TASK',
+        taskId,
+        actor: 'system',
+        status: 'OPEN',
+      },
+      {
+        ts: '2026-07-13T08:00:00.000Z',
+        event: 'REPORT',
+        taskId,
+        actor: 'orch-main',
+        status: 'REPORTED',
+      },
+    ]);
+
+    const taskEvidenceDir = path.join(home.evidenceDir, taskId);
+    fs.mkdirSync(path.join(taskEvidenceDir, 'qa-unit'), { recursive: true });
+    fs.writeFileSync(
+      path.join(taskEvidenceDir, '_merged.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        derivedAt: '2026-07-13T08:00:00.000Z',
+        taskId,
+        requiredAgents: ['qa-main'],
+        presentAgents: ['qa-main'],
+        missingAgents: [],
+        complete: true,
+        items: [
+          {
+            agentId: 'qa-main',
+            unitId: 'qa-unit',
+            submissionId,
+            artifactPath: `${taskId}/qa-unit/${submissionId}.json`,
+          },
+        ],
+      }),
+    );
+
+    const { createZigrixStore } = await import('../dashboard/src/lib/zigrix-store.js');
+    const store = createZigrixStore({
+      zigrixHome: home.zigrixHome,
+      agentsStateDir: home.agentsDir,
+      invokeTool: async () => ({ ok: true }),
+    });
+
+    const detail = store.loadTaskDetail(taskId);
+    const executionUnits = detail.meta.data.executionUnits as Array<{
+      workPackages: Array<{ status: string }>;
+    }>;
+
+    expect(executionUnits[0]?.workPackages[0]?.status).toBe('DONE');
+    expect(detail.evidence.merged?.presentAgents).toEqual(['qa-main']);
+    expect(detail.evidence.agents.map((agent) => agent.agentId)).toContain('qa-main');
   });
 });

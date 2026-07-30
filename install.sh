@@ -2,36 +2,6 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-WITH_OPENCLAW_SKILLS=0
-
-usage() {
-  cat <<'EOF'
-Usage: ./install.sh [--with-openclaw-skills]
-
-Builds the Node/TypeScript Zigrix CLI from this checkout and exposes the
-`zigrix` command via `npm link`.
-
-After install, run `zigrix onboard` to complete setup.
-EOF
-}
-
-for arg in "$@"; do
-  case "$arg" in
-    --with-openclaw-skills)
-      WITH_OPENCLAW_SKILLS=1
-      ;;
-    -h|--help)
-      usage
-      exit 0
-      ;;
-    *)
-      echo "Unknown argument: $arg" >&2
-      usage >&2
-      exit 2
-      ;;
-  esac
-done
-
 if ! command -v node >/dev/null 2>&1; then
   echo "Error: Node.js 22+ is required but not found on PATH." >&2
   exit 1
@@ -195,24 +165,10 @@ npm run build
 npm run build:dashboard
 npm link
 
-# Symlink the canonical checkout entry to /usr/local/bin for non-login shell access
-# (for example, OpenClaw agents using exec). PATH lookup is intentionally not trusted.
+# Symlink the canonical checkout entry to /usr/local/bin for non-login shell access.
 ensure_zigrix_launcher /usr/local/bin/zigrix
 ZIGRIX_SOURCE="$(canonical_zigrix_source)"
 
-if [[ "$WITH_OPENCLAW_SKILLS" == "1" ]]; then
-  ZIGRIX_CONFIG_PATH="$HOME/.zigrix/zigrix.config.json"
-  if [[ ! -f "$ZIGRIX_CONFIG_PATH" ]]; then
-    echo "Error: Zigrix is not initialized at $ZIGRIX_CONFIG_PATH. Run '$ZIGRIX_SOURCE onboard' once, then rerun './install.sh --with-openclaw-skills'." >&2
-    exit 1
-  fi
-
-  echo "Synchronizing OpenClaw skills through the canonical skills-only configure path..."
-  if ! "$ZIGRIX_SOURCE" configure --section skills --yes; then
-    echo "Error: OpenClaw skill synchronization failed; see the configure diagnostics above for the actual cause." >&2
-    exit 1
-  fi
-fi
 
 cat <<EOF
 Zigrix install complete.

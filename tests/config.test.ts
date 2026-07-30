@@ -26,7 +26,7 @@ describe('zigrix config schema', () => {
             'qa-main': {
               label: 'qa-main',
               role: 'qa',
-              runtime: 'openclaw',
+              runtime: 'codex',
               enabled: true,
               metadata: {},
             },
@@ -73,14 +73,14 @@ describe('zigrix config schema', () => {
             'real-orch': {
               label: 'real-orch',
               role: 'orchestrator',
-              runtime: 'openclaw',
+              runtime: 'codex',
               enabled: true,
               metadata: {},
             },
             'qa-main': {
               label: 'qa-main',
               role: 'qa',
-              runtime: 'openclaw',
+              runtime: 'claude',
               enabled: true,
               metadata: {},
             },
@@ -104,7 +104,7 @@ describe('zigrix config schema', () => {
           'qa-main': {
             label: 'qa-main',
             role: 'qa',
-            runtime: 'openclaw',
+            runtime: 'codex',
             enabled: true,
             metadata: {},
           },
@@ -128,7 +128,7 @@ describe('zigrix config schema', () => {
             'orch-main': {
               label: 'orch-main',
               role: 'orchestrator',
-              runtime: 'openclaw',
+              runtime: 'codex',
               enabled: true,
               metadata: {},
             },
@@ -182,14 +182,14 @@ describe('zigrix config schema', () => {
             'orch-main': {
               label: 'orch-main',
               role: 'orchestrator',
-              runtime: 'openclaw',
+              runtime: 'codex',
               enabled: true,
               metadata: {},
             },
             'qa-main': {
               label: 'qa-main',
               role: 'qa',
-              runtime: 'openclaw',
+              runtime: 'claude',
               enabled: true,
               metadata: {},
             },

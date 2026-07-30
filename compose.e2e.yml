@@ -1,0 +1,58 @@
+name: zigrix-local-e2e
+
+x-zigrix-e2e: &zigrix-e2e
+  image: zigrix-local-e2e:dev
+  environment: &zigrix-e2e-env
+    HOME: /e2e/home
+    ZIGRIX_CLI_ENTRY: /app/dist/index.js
+    E2E_ADMIN_USER: ${E2E_ADMIN_USER:-admin}
+    E2E_ADMIN_PASSWORD: ${E2E_ADMIN_PASSWORD:-zigrix-demo}
+    E2E_STEP_DELAY_MS: ${E2E_STEP_DELAY_MS:-1500}
+  volumes:
+    - zigrix-e2e-home:/e2e/home
+  init: true
+
+services:
+  setup:
+    <<: *zigrix-e2e
+    build:
+      context: .
+      dockerfile: Dockerfile.e2e
+    command: ["node", "scripts/e2e/docker-setup.mjs"]
+    restart: "no"
+
+  dashboard:
+    <<: *zigrix-e2e
+    command: ["node", "dist/index.js", "dashboard", "--port", "3838"]
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+    ports:
+      - "${E2E_DASHBOARD_PORT:-3838}:3838"
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - >-
+          fetch('http://127.0.0.1:3838/api/auth/setup')
+          .then((response) => process.exit([200, 404].includes(response.status) ? 0 : 1))
+          .catch(() => process.exit(1))
+      interval: 2s
+      timeout: 2s
+      retries: 30
+      start_period: 5s
+    restart: unless-stopped
+
+  simulator:
+    <<: *zigrix-e2e
+    command: ["node", "scripts/e2e/docker-scenario.mjs"]
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+      dashboard:
+        condition: service_healthy
+    restart: "no"
+
+volumes:
+  zigrix-e2e-home:

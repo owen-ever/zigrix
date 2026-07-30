@@ -1,4 +1,4 @@
-import type { ZigrixConversationData, ZigrixEventRow, ZigrixTaskDetailData } from '@/types/dashboard';
+import type { ZigrixEventRow, ZigrixRoomConversationData, ZigrixTaskDetailData } from '@/types/dashboard';
 
 export function bindSelectedTaskDetail(
   selectedTaskId: string | null,
@@ -10,8 +10,8 @@ export function bindSelectedTaskDetail(
 
 export function bindSelectedTaskConversation(
   selectedTaskId: string | null,
-  conversation: ZigrixConversationData | null,
-): ZigrixConversationData | null {
+  conversation: ZigrixRoomConversationData | null,
+): ZigrixRoomConversationData | null {
   if (!selectedTaskId || !conversation) return null;
   return conversation.taskId === selectedTaskId ? conversation : null;
 }

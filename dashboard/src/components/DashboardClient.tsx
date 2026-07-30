@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   TaskListItem,
-  ZigrixConversationData,
+  ZigrixRoomConversationData,
   ZigrixOverviewData,
   ZigrixTaskDetailData,
 } from '@/types/dashboard';
@@ -22,7 +22,7 @@ import styles from './DashboardClient.module.css';
 type Props = {
   initialOverview: ZigrixOverviewData;
   initialTaskDetail: ZigrixTaskDetailData | null;
-  initialConversation: ZigrixConversationData | null;
+  initialConversation: ZigrixRoomConversationData | null;
   initialSelectedTaskId: string | null;
   zigrixVersion: string;
 };
@@ -52,7 +52,7 @@ export function DashboardClient({
   const [overview, setOverview] = useState<ZigrixOverviewData>(initialOverview);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(initialSelectedTaskId);
   const [taskDetail, setTaskDetail] = useState<ZigrixTaskDetailData | null>(initialTaskDetail);
-  const [conversation, setConversation] = useState<ZigrixConversationData | null>(initialConversation);
+  const [conversation, setConversation] = useState<ZigrixRoomConversationData | null>(initialConversation);
   const [activeTab, setActiveTab] = useState<RightTab>('detail');
   const [sseStatus, setSseStatus] = useState<SseStatus>('connecting');
   const [loading, setLoading] = useState(false);
@@ -88,7 +88,7 @@ export function DashboardClient({
 
     const [detail, conv] = await Promise.all([
       fetchJson<ZigrixTaskDetailData>(`/api/tasks/${encodeURIComponent(taskId)}`),
-      fetchJson<ZigrixConversationData>(`/api/tasks/${encodeURIComponent(taskId)}/conversation`),
+      fetchJson<ZigrixRoomConversationData>(`/api/tasks/${encodeURIComponent(taskId)}/conversation`),
     ]);
 
     if (panelLoadTokenRef.current !== token) return;
@@ -207,22 +207,15 @@ export function DashboardClient({
         const payload = JSON.parse(ev.data) as {
           ts?: string;
           taskId?: string;
-          sessionKeys?: string[];
-          stream?: ZigrixConversationData['stream'];
-          recentEvents?: ZigrixConversationData['recentEvents'];
-          openclawAvailable?: boolean;
+          rooms?: ZigrixRoomConversationData['rooms'];
         };
         if (payload.ts) lastEventTsRef.current = payload.ts;
-        if (payload.taskId && payload.taskId === selectedTaskId) {
-          setConversation((prev) => ({
+        if (payload.taskId && payload.taskId === selectedTaskId && payload.rooms) {
+          setConversation({
             generatedAt: new Date().toISOString(),
-            taskId: payload.taskId || selectedTaskId,
-            sessionKeys: payload.sessionKeys || prev?.sessionKeys || [],
-            stream: payload.stream || prev?.stream || [],
-            recentEvents: payload.recentEvents || prev?.recentEvents || [],
-            sessions: prev?.sessions || [],
-            openclawAvailable: payload.openclawAvailable ?? prev?.openclawAvailable ?? false,
-          }));
+            taskId: payload.taskId,
+            rooms: payload.rooms,
+          });
         }
       });
 

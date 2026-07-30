@@ -1,134 +1,184 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
-import type { ZigrixConversationData } from '@/types/dashboard';
+import { useEffect, useRef, useState } from 'react';
+import type { RoomProjectionData, RoomSteerAction, ZigrixRoomConversationData } from '@/types/dashboard';
 import styles from './ConversationTab.module.css';
 
 type Props = {
-  selectedTaskId: string | null;
-  conversation: ZigrixConversationData | null;
+  selectedTaskId?: string | null;
+  conversation?: ZigrixRoomConversationData | null;
+  browserActorId?: string;
 };
 
-type ContentPart = { type: 'text' | 'thinking' | 'toolCall' | 'toolResult'; text: string; toolName?: string };
-
-function hashColor(input: string) {
-  let hash = 0;
-  for (let i = 0; i < input.length; i += 1) hash = (hash << 5) - hash + input.charCodeAt(i);
-  const hue = Math.abs(hash) % 360;
-  return `hsl(${hue} 65% 45%)`;
+function statusLabel(status: 'queued' | 'delivered' | 'consumed' | 'diagnostic'): string {
+  return { queued: '대기', delivered: '전달됨', consumed: '소비됨', diagnostic: '진단' }[status];
 }
 
-function asParts(content: unknown, toolName?: string | null): ContentPart[] {
-  if (typeof content === 'string') return [{ type: 'text', text: content }];
-  if (!Array.isArray(content)) {
-    return [{ type: 'text', text: content == null ? '' : JSON.stringify(content, null, 2) }];
-  }
-
-  return content.flatMap<ContentPart>((item) => {
-    if (!item || typeof item !== 'object') return [];
-    const row = item as Record<string, unknown>;
-    const type = String(row.type || 'text');
-
-    if ((type === 'text' || type === 'markdown') && typeof row.text === 'string') {
-      return [{ type: 'text', text: row.text }];
-    }
-    if (type === 'thinking' && typeof row.thinking === 'string') {
-      return [{ type: 'thinking', text: row.thinking }];
-    }
-    if ((type === 'tool_use' || type === 'toolCall') && (typeof row.name === 'string' || typeof row.toolName === 'string')) {
-      const name = (row.name as string) || (row.toolName as string) || toolName || 'tool';
-      return [{ type: 'toolCall', toolName: name, text: JSON.stringify(row.input ?? row.arguments ?? {}, null, 2) }];
-    }
-    if (type === 'tool_result' || type === 'toolResult') {
-      return [{ type: 'toolResult', toolName: toolName || 'tool', text: typeof row.content === 'string' ? row.content : JSON.stringify(row.content ?? row, null, 2) }];
-    }
-    if (typeof row.text === 'string') return [{ type: 'text', text: row.text }];
-    return [{ type: 'text', text: JSON.stringify(row, null, 2) }];
-  });
+function diagnosticLabel(diagnostic: 'rejected' | 'delivery_unknown'): string {
+  return diagnostic === 'rejected' ? '거부됨' : '전달 상태 불명';
+}
+function blockedLabel(reason: 'provider_auth' | 'provider_quota'): string {
+  return reason === 'provider_auth' ? '인증 필요' : '할당량 또는 요청 제한';
 }
 
-function shouldShowPart(part: ContentPart, role: string | null, debug: boolean) {
-  if (part.type === 'text') return role === 'assistant' || role === 'user';
-  return debug;
+function diagnosticSteers(room: RoomProjectionData) {
+  return [...room.steers]
+    .filter((steer) => steer.status === 'diagnostic' && steer.diagnostic)
+    .sort((a, b) => b.seq - a.seq);
 }
 
-export function ConversationTab({ selectedTaskId, conversation }: Props) {
-  const [debug, setDebug] = useState(false);
+export function ConversationTab({ selectedTaskId, conversation, browserActorId }: Props) {
   const listRef = useRef<HTMLDivElement | null>(null);
+  const [text, setText] = useState('');
+  const [recipient, setRecipient] = useState('');
+  const [selectedRecipient, setSelectedRecipient] = useState('');
+  const [selectedDiagnosticId, setSelectedDiagnosticId] = useState('');
+  const [pending, setPending] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    const el = listRef.current;
-    if (!el) return;
-    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (distance < 200) {
-      el.scrollTop = el.scrollHeight;
+    const element = listRef.current;
+    if (element) element.scrollTop = element.scrollHeight;
+  }, [conversation?.rooms]);
+
+  async function steer(room: RoomProjectionData, action: RoomSteerAction) {
+    if (pending) return;
+    const diagnostic = diagnosticSteers(room).find((entry) => entry.steerId === selectedDiagnosticId);
+    const targetRecipient = recipient.trim() || selectedRecipient;
+    if ((action === 'assume_delivered' || action === 'resend') && !diagnostic) return;
+    if ((action === 'interrupt' || action === 'redirect') && !/^(codex|claude):[A-Za-z0-9._-]{1,128}$/.test(targetRecipient)) {
+      setError('유효한 수신자를 입력하세요.');
+      return;
     }
-  }, [conversation?.stream.length]);
-
-  const messages = useMemo(() => conversation?.stream || [], [conversation]);
-
-  if (!selectedTaskId) return <div className={styles.empty}>태스크를 선택해 주세요.</div>;
-
-  if (!conversation || conversation.taskId !== selectedTaskId) {
-    return <div className={styles.notice}>대화 내역을 불러오는 중...</div>;
+    setPending(`${room.roomId}:${action}`);
+    setError(null);
+    try {
+      const response = await fetch(`/api/rooms/${encodeURIComponent(room.roomId)}/steer`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action,
+          ...((action === 'interrupt' || action === 'redirect') ? {
+            ...(text ? { text } : {}),
+            recipient: targetRecipient,
+            idempotencyKey: crypto.randomUUID(),
+            ...(browserActorId ? { browserActorId } : {}),
+          } : {}),
+          ...((action === 'assume_delivered' || action === 'resend') && diagnostic ? { steerId: diagnostic.steerId } : {}),
+        }),
+      });
+      if (!response.ok) {
+        const payload = await response.json().catch(() => ({}));
+        throw new Error(typeof payload.error === 'string' ? payload.error : `HTTP ${response.status}`);
+      }
+      setText('');
+      setRecipient('');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '조종 요청에 실패했습니다.');
+    } finally {
+      setPending(null);
+    }
   }
 
-  if (!conversation.openclawAvailable) {
-    return <div className={styles.notice}>OpenClaw 연동 필요</div>;
+  if (!conversation) {
+    return selectedTaskId
+      ? <div className={styles.notice}>룸 상태를 불러오는 중...</div>
+      : <div className={styles.empty}>태스크를 선택해 주세요.</div>;
+  }
+
+  if (!conversation.rooms.length) {
+    return <div className={styles.notice}>연결된 룸이 없습니다.</div>;
   }
 
   return (
     <div className={styles.wrap}>
-      <label className={styles.toggle}>
-        <input type="checkbox" checked={debug} onChange={(e) => setDebug(e.target.checked)} />
-        <span>Debug</span>
-      </label>
-
       <div ref={listRef} className={styles.list}>
-        {messages.length === 0 ? <div className={styles.notice}>대화 내역이 없습니다.</div> : null}
-        {messages.map((msg, idx) => {
-          const parts = asParts(msg.content, msg.toolName);
-          const agentColor = hashColor(msg.agentId || msg.agentName || 'agent');
+        {conversation.rooms.map((room) => {
+          const diagnostics = diagnosticSteers(room);
+          const diagnostic = diagnostics.find((entry) => entry.steerId === selectedDiagnosticId);
+          const recipients = [...new Set(room.steers.map((entry) => entry.recipient))];
           return (
-            <article key={`${msg.sessionKey}-${msg.timestamp || idx}`} className={styles.message}>
-              <header className={styles.header}>
-                <span className={styles.agent} style={{ backgroundColor: agentColor }}>{msg.agentName || msg.agentId}</span>
-                <span className={styles.meta}>{msg.role || 'unknown'}</span>
-                <span className={styles.meta}>{msg.ts ? new Date(msg.ts).toLocaleTimeString('ko-KR') : '-'}</span>
-              </header>
-
-              <div className={styles.body}>
-                {parts.filter((p) => shouldShowPart(p, msg.role, debug)).map((part, pidx) => {
-                  if (part.type === 'thinking') {
-                    return (
-                      <details key={pidx} className={styles.thinking}>
-                        <summary>thinking</summary>
-                        <pre>{part.text}</pre>
-                      </details>
-                    );
-                  }
-
-                  if (part.type === 'toolCall' || part.type === 'toolResult') {
-                    return (
-                      <div key={pidx} className={styles.toolBox}>
-                        <span className={styles.toolName}>{part.type}: {part.toolName}</span>
-                        <pre>{part.text}</pre>
-                      </div>
-                    );
-                  }
-
-                  return (
-                    <div key={pidx} className={styles.markdown}>
-                      <ReactMarkdown>{part.text || ''}</ReactMarkdown>
-                    </div>
-                  );
-                })}
+            <section key={room.roomId} className={styles.body}>
+              <div className={styles.header}>
+                <span className={styles.agent}>룸 {room.roomId}</span>
+                <span className={styles.meta}>리스 {room.leaseEpoch}</span>
               </div>
-            </article>
+              {room.blocked ? <div className={styles.notice}>공급자 차단: {blockedLabel(room.blocked.reason)} ({room.blocked.provider}, {room.blocked.stage})</div> : null}
+              <label className={styles.meta}>
+                수신자 선택
+                <select
+                  aria-label={`룸 ${room.roomId} 수신자 선택`}
+                  value={selectedRecipient}
+                  onChange={(event) => setSelectedRecipient(event.target.value)}
+                >
+                  <option value="">수신자를 선택하세요</option>
+                  {recipients.map((entryRecipient) => <option key={entryRecipient} value={entryRecipient}>{entryRecipient}</option>)}
+                </select>
+              </label>
+              <input
+                aria-label={`룸 ${room.roomId} 수신자 입력`}
+                value={recipient}
+                maxLength={135}
+                onChange={(event) => setRecipient(event.target.value)}
+                placeholder="codex:agent 또는 claude:agent"
+              />
+              <textarea
+                aria-label={`룸 ${room.roomId} 조종 메시지`}
+                value={text}
+                maxLength={32 * 1024}
+                onChange={(event) => setText(event.target.value)}
+                placeholder="중단 또는 리디렉션 지시를 입력하세요"
+              />
+              <div className={styles.header}>
+                <button type="button" disabled={Boolean(pending) || !/^(codex|claude):[A-Za-z0-9._-]{1,128}$/.test(recipient.trim() || selectedRecipient)} onClick={() => void steer(room, 'interrupt')}>중단</button>
+                <button type="button" disabled={Boolean(pending) || !text || !/^(codex|claude):[A-Za-z0-9._-]{1,128}$/.test(recipient.trim() || selectedRecipient)} onClick={() => void steer(room, 'redirect')}>리디렉션</button>
+                <label className={styles.meta}>
+                  진단 조종 선택
+                  <select
+                    aria-label={`룸 ${room.roomId} 진단 조종 선택`}
+                    value={selectedDiagnosticId}
+                    onChange={(event) => setSelectedDiagnosticId(event.target.value)}
+                  >
+                    <option value="">진단 조종을 선택하세요</option>
+                    {diagnostics.map((entry) => <option key={entry.steerId} value={entry.steerId}>{entry.steerId}</option>)}
+                  </select>
+                </label>
+                <button type="button" disabled={Boolean(pending) || !diagnostic} onClick={() => void steer(room, 'assume_delivered')}>전달로 처리</button>
+                <button type="button" disabled={Boolean(pending) || !diagnostic} onClick={() => void steer(room, 'resend')}>다시 보내기</button>
+              </div>
+              <div className={styles.header}>
+                <span className={styles.meta}>수명주기 이벤트</span>
+              </div>
+              {[...room.events].sort((a, b) => a.seq - b.seq).map((event) => (
+                <article key={`${event.roomId}:${event.seq}`} className={styles.message}>
+                  <header className={styles.header}>
+                    <span className={styles.agent}>{event.phase}</span>
+                    <span className={styles.meta}>{new Date(event.timestamp).toLocaleString('ko-KR')}</span>
+                  </header>
+                </article>
+              ))}
+              <div className={styles.header}>
+                <span className={styles.meta}>조종 기록</span>
+              </div>
+              {[...room.steers].sort((a, b) => a.seq - b.seq).map((entry) => (
+                <article key={entry.steerId} className={styles.message}>
+                  <header className={styles.header}>
+                    <span className={styles.agent}>{entry.kind}</span>
+                    <span className={styles.meta}>{entry.status === 'diagnostic' && entry.diagnostic ? diagnosticLabel(entry.diagnostic) : statusLabel(entry.status)}</span>
+                    {entry.in_flight ? <span className={styles.meta}>in-flight</span> : null}
+                    {entry.assumed ? <span className={styles.meta}>assumed</span> : null}
+                    <span className={styles.meta}>{entry.recipient}</span>
+                    <span className={styles.meta}>{entry.transport}</span>
+                  </header>
+                  {entry.status === 'diagnostic' && entry.diagnostic ? <div className={styles.notice}>진단: {diagnosticLabel(entry.diagnostic)}</div> : null}
+                </article>
+              ))}
+              {!room.events.length && !room.steers.length ? <div className={styles.notice}>룸 기록이 없습니다.</div> : null}
+            </section>
           );
         })}
       </div>
+      {error ? <div className={styles.notice}>{error}</div> : null}
     </div>
   );
 }

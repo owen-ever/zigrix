@@ -1,11 +1,15 @@
 {
   "description": "npm pack --dry-run --json --ignore-scripts baseline for zigrix package",
   "tolerancePercent": 1,
-  "forbiddenPrefixes": ["dist/dashboard/node_modules/"],
+  "forbiddenPrefixes": [
+    "dist/dashboard/node_modules/",
+    "skills/",
+    "support/openclaw-versions.json"
+  ],
   "requiredPaths": ["dist/dashboard/server.js"],
   "metrics": {
-    "packageSize": 770241,
-    "unpackedSize": 2984038,
-    "entryCount": 204
+    "packageSize": 796142,
+    "unpackedSize": 3146100,
+    "entryCount": 239
   }
 }

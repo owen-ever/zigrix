@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createZigrixStore } from '@/lib/zigrix-store';
+import { SupervisorClientError } from '@/lib/supervisor-client';
 import { applyCors, handleCorsPreflight, rejectDisallowedOrigin } from '@/lib/cors';
 
 export const runtime = 'nodejs';
@@ -28,6 +29,12 @@ export async function GET(
     const conversation = await store.loadTaskConversation(taskId);
     return applyCors(request, NextResponse.json(conversation));
   } catch (error) {
+    if (error instanceof SupervisorClientError && error.code === 'supervisor_unavailable') {
+      return applyCors(
+        request,
+        NextResponse.json({ error: 'Conversation service unavailable' }, { status: 503 }),
+      );
+    }
     console.error(`[conversation] Failed to load conversation for task ${taskId}:`, error);
     return applyCors(
       request,

@@ -10,19 +10,8 @@ import { describe, expect, it } from 'vitest';
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const nodeBin = process.execPath;
 
-function setupOpenClawConfig(tmpBase: string) {
-  const openclawHome = path.join(tmpBase, '.openclaw');
-  fs.mkdirSync(openclawHome, { recursive: true });
-  fs.writeFileSync(path.join(openclawHome, 'openclaw.json'), JSON.stringify({
-    agents: {
-      list: [
-        { id: 'main', default: true },
-        { id: 'orch-main', name: 'orch-main', identity: { theme: 'Orchestrator Agent' } },
-        { id: 'qa-main', name: 'qa-main', identity: { theme: 'QA Agent' } },
-      ],
-    },
-  }));
-  return openclawHome;
+function registerAgent(env: NodeJS.ProcessEnv, id: string, role: string) {
+  runCli(['agent', 'add', '--id', id, '--role', role, '--runtime', 'claude', '--include', '--json'], env);
 }
 
 function runCli(args: string[], env: NodeJS.ProcessEnv): string {
@@ -47,6 +36,8 @@ function createInProgressTask(
   sessionId = 'stale-orchestrator',
 ): InProgressTask {
   runCli(['onboard', '--yes', '--json'], env);
+  registerAgent(env, 'orch-main', 'orchestrator');
+  registerAgent(env, 'qa-main', 'qa');
   const created = JSON.parse(runCli([
     'task', 'create',
     '--title', 'Stale task',
@@ -87,15 +78,15 @@ function createInProgressTask(
 describe('session-aware stale policy', () => {
   it('records a deleted session as request-only until the orchestrator acknowledges it', () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'zigrix-stale-dead-'));
-    const openclawHome = setupOpenClawConfig(tmpRoot);
-    const env = { ...process.env, HOME: tmpRoot, OPENCLAW_HOME: openclawHome };
+    const sessionsRoot = path.join(tmpRoot, 'provider-sessions');
+    const env = { ...process.env, HOME: tmpRoot };
     const sessionId = 'dead-session-001';
     const task = createInProgressTask(tmpRoot, env, sessionId);
-    const sessionsDir = path.join(openclawHome, 'agents', 'orch-main', 'sessions');
+    const sessionsDir = path.join(sessionsRoot, 'orch-main', 'sessions');
     fs.mkdirSync(sessionsDir, { recursive: true });
     fs.writeFileSync(path.join(sessionsDir, `${sessionId}.jsonl.deleted.20260410T000000Z`), '');
 
-    const preview = JSON.parse(runCli(['task', 'stale', '--hours', '24', '--json'], env)) as {
+    const preview = JSON.parse(runCli(['task', 'stale', '--hours', '24', '--sessions-dir', sessionsRoot, '--json'], env)) as {
       count: number;
       tasks: Array<{ reasonCode: string; reportLine: string }>;
     };
@@ -103,7 +94,7 @@ describe('session-aware stale policy', () => {
     expect(preview.tasks[0]?.reasonCode).toBe('session_dead');
     expect(preview.tasks[0]?.reportLine).toContain('session_dead');
 
-    const applied = JSON.parse(runCli(['task', 'stale', '--hours', '24', '--apply', '--json'], env)) as {
+    const applied = JSON.parse(runCli(['task', 'stale', '--hours', '24', '--sessions-dir', sessionsRoot, '--apply', '--json'], env)) as {
       requestOnly: boolean;
       count: number;
       changed: Array<{
@@ -161,11 +152,11 @@ describe('session-aware stale policy', () => {
 
   it('keeps exact but missing session files on timeout-only detection', () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'zigrix-stale-mapping-'));
-    const openclawHome = setupOpenClawConfig(tmpRoot);
-    const env = { ...process.env, HOME: tmpRoot, OPENCLAW_HOME: openclawHome };
+    const sessionsRoot = path.join(tmpRoot, 'provider-sessions');
+    const env = { ...process.env, HOME: tmpRoot };
     const task = createInProgressTask(tmpRoot, env, 'mapped-but-absent');
 
-    const preview = JSON.parse(runCli(['task', 'stale', '--hours', '0', '--json'], env)) as {
+    const preview = JSON.parse(runCli(['task', 'stale', '--hours', '0', '--sessions-dir', sessionsRoot, '--json'], env)) as {
       count: number;
       tasks: Array<{
         reasonCode: string;
@@ -183,8 +174,7 @@ describe('session-aware stale policy', () => {
 
   it('records timeout detection without changing the top-level status', () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'zigrix-stale-timeout-'));
-    const openclawHome = setupOpenClawConfig(tmpRoot);
-    const env = { ...process.env, HOME: tmpRoot, OPENCLAW_HOME: openclawHome };
+    const env = { ...process.env, HOME: tmpRoot };
     const task = createInProgressTask(tmpRoot, env);
 
     const applied = JSON.parse(runCli([

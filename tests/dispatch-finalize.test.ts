@@ -40,11 +40,11 @@ function makeTempSetup() {
     },
     agents: {
       registry: {
-        'orch-main': { label: 'orch-main', role: 'orchestrator', runtime: 'openclaw', enabled: true, metadata: {} },
-        'qa-main': { label: 'qa-main', role: 'qa', runtime: 'openclaw', enabled: true, metadata: {} },
-        'frontend-main': { label: 'frontend-main', role: 'frontend', runtime: 'openclaw', enabled: true, metadata: {} },
-        'backend-main': { label: 'backend-main', role: 'backend', runtime: 'openclaw', enabled: true, metadata: {} },
-        'security-main': { label: 'security-main', role: 'security', runtime: 'openclaw', enabled: true, metadata: {} },
+        'orch-main': { label: 'orch-main', role: 'orchestrator', runtime: 'claude', enabled: true, metadata: {} },
+        'qa-main': { label: 'qa-main', role: 'qa', runtime: 'claude', enabled: true, metadata: {} },
+        'frontend-main': { label: 'frontend-main', role: 'frontend', runtime: 'claude', enabled: true, metadata: {} },
+        'backend-main': { label: 'backend-main', role: 'backend', runtime: 'claude', enabled: true, metadata: {} },
+        'security-main': { label: 'security-main', role: 'security', runtime: 'claude', enabled: true, metadata: {} },
       },
       orchestration: {
         participants: ['orch-main', 'qa-main', 'frontend-main', 'backend-main', 'security-main'],
@@ -638,8 +638,8 @@ describe('dispatch and finalize', () => {
       },
       agents: {
         registry: {
-          'custom-orch': { label: 'custom-orch', role: 'orchestrator', runtime: 'openclaw', enabled: true, metadata: {} },
-          'custom-qa': { label: 'custom-qa', role: 'qa', runtime: 'openclaw', enabled: true, metadata: {} },
+          'custom-orch': { label: 'custom-orch', role: 'orchestrator', runtime: 'claude', enabled: true, metadata: {} },
+          'custom-qa': { label: 'custom-qa', role: 'qa', runtime: 'claude', enabled: true, metadata: {} },
         },
         orchestration: {
           participants: ['custom-orch', 'custom-qa'],

@@ -1,4 +1,15 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+const supervisor = vi.hoisted(() => {
+  class SupervisorClientError extends Error {
+    constructor(public readonly code: string, message: string) { super(message); }
+  }
+  return { SupervisorClientError, client: { projectRoom: vi.fn(), steerRoom: vi.fn(), listRooms: vi.fn() } };
+});
+
+vi.mock('../dashboard/src/lib/supervisor-client.js', () => ({
+  SupervisorClientError: supervisor.SupervisorClientError,
+  supervisorClient: supervisor.client,
+}));
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -24,7 +35,7 @@ function createHome(): TestHome {
     JSON.stringify({
       agents: {
         registry: {
-          'orch-main': { label: 'orch-main', role: 'orchestrator' },
+          'orch-main': { label: 'orch-main', role: 'orchestrator', runtime: 'claude' },
         },
       },
     }),
@@ -40,6 +51,14 @@ function writeTaskMeta(tasksDir: string, taskId: string, meta: Record<string, un
   fs.writeFileSync(
     path.join(tasksDir, `${taskId}.meta.json`),
     JSON.stringify({ taskId, ...meta }, null, 2) + '\n',
+  );
+}
+function writeRoomManifest(zigrixHome: string, roomId: string, taskId: string) {
+  const roomDir = path.join(zigrixHome, 'rooms', roomId);
+  fs.mkdirSync(roomDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(roomDir, 'manifest.json'),
+    `${JSON.stringify({ schemaVersion: 1, roomId, taskId, leaseEpoch: 1 })}\n`,
   );
 }
 
@@ -68,6 +87,7 @@ describe('dashboard selected-task panel data should not be truncated to overview
   let home: TestHome;
 
   beforeEach(() => {
+    vi.resetAllMocks();
     home = createHome();
   });
 
@@ -107,40 +127,28 @@ describe('dashboard selected-task panel data should not be truncated to overview
     expect(detail.task.events.at(-1)?.taskId).toBe(olderTaskId);
   });
 
-  it('loadTaskConversation returns full task-specific recentEvents for an older task with 100+ events', async () => {
-    const olderTaskId = 'DEV-OLD-101';
-    const newerTaskId = 'DEV-NEW-101';
-
-    writeTaskMeta(home.tasksDir, olderTaskId, {
-      title: 'Older conversation history task',
-      scale: 'normal',
-      status: 'REPORTED',
-    });
-    writeTaskMeta(home.tasksDir, newerTaskId, {
-      title: 'Newer conversation task',
-      scale: 'simple',
-      status: 'IN_PROGRESS',
-    });
-
-    const olderEvents = buildTaskEvents(olderTaskId, 120, Date.parse('2026-01-10T00:00:00.000Z'));
-    const newerEvents = buildTaskEvents(newerTaskId, 40, Date.parse('2026-02-10T00:00:00.000Z'));
-    writeEvents(home.zigrixHome, [...olderEvents, ...newerEvents]);
+  it('loadTaskConversation passes through more than 120 projected room events without truncation', async () => {
+    const taskId = 'DEV-OLD-101';
+    const roomId = 'room-older-task';
+    writeRoomManifest(home.zigrixHome, roomId, taskId);
+    supervisor.client.listRooms.mockResolvedValue([
+      { roomId, taskId, leaseEpoch: 1, eventCount: 140, steerCount: 0 },
+    ]);
+    const events = Array.from({ length: 140 }, (_, index) => ({
+      roomId,
+      taskId,
+      seq: index + 1,
+      leaseEpoch: 1,
+      phase: 'RUNNING',
+      timestamp: new Date(Date.parse('2026-01-10T00:00:00.000Z') + index * 1_000).toISOString(),
+    }));
+    supervisor.client.projectRoom.mockResolvedValue({ roomId, taskId, leaseEpoch: 1, events, steers: [] });
 
     const { createZigrixStore } = await import('../dashboard/src/lib/zigrix-store.js');
-    const store = createZigrixStore({
-      zigrixHome: home.zigrixHome,
-      agentsStateDir: home.agentsDir,
-      invokeTool: async () => ({ ok: true }),
-    });
+    const conversation = await createZigrixStore({ zigrixHome: home.zigrixHome }).loadTaskConversation(taskId);
 
-    const overview = store.loadOverview();
-    expect(overview.recentEvents.length).toBe(30);
-    expect(overview.recentEvents.some((event) => event.taskId === olderTaskId)).toBe(false);
-
-    const conversation = await store.loadTaskConversation(olderTaskId);
-    expect(conversation.recentEvents.length).toBe(120);
-    expect(conversation.recentEvents[0]?.event).toBe('worker_done');
-    expect(conversation.recentEvents.at(-1)?.event).toBe('task_created');
-    expect(conversation.recentEvents.every((event) => event.sessionKey === null)).toBe(true);
+    expect(conversation.rooms).toHaveLength(1);
+    expect(conversation.rooms[0]?.events).toHaveLength(140);
+    expect(conversation.rooms[0]?.events.map((event) => event.seq)).toEqual(events.map((event) => event.seq));
   });
 });

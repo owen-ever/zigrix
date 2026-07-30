@@ -2,18 +2,15 @@ import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import path from 'node:path';
-import os from 'node:os';
 
 import {
   getCanonicalConfigHome,
   readCanonicalConfigSnapshot,
   toAbsolute,
 } from './zigrix-config';
+import { supervisorClient } from './supervisor-client';
+import type { ZigrixRoomConversationData } from '@/types/dashboard';
 
-// ─── Paths ────────────────────────────────────────────────────────────────────
-
-const DEFAULT_SUBAGENT_RUNS_PATH = path.join(os.homedir(), '.openclaw', 'subagents', 'runs.json');
-const FALLBACK_GATEWAY_URL = 'http://127.0.0.1:18789';
 
 type ZigrixConfigSnapshot = {
   paths?: {
@@ -25,11 +22,6 @@ type ZigrixConfigSnapshot = {
     indexFile?: string;
     runsDir?: string;
     rulesDir?: string;
-  };
-  openclaw?: {
-    home?: string;
-    binPath?: string | null;
-    gatewayUrl?: string;
   };
   agents?: unknown;
 };
@@ -65,22 +57,6 @@ function resolveZigrixStatePaths(zigrixHome: string, snapshot: ZigrixConfigSnaps
   return { baseDir, indexPath, eventsPath, specsDir, evidenceDir };
 }
 
-// ─── Zigrix config openclaw section reader ────────────────────────────────────
-
-function readZigrixOpenClawConfig(snapshot: ZigrixConfigSnapshot | null): {
-  home: string;
-  binPath: string | null;
-  gatewayUrl: string;
-} | null {
-  const oc = snapshot?.openclaw;
-  if (!oc || typeof oc !== 'object') return null;
-
-  return {
-    home: typeof oc.home === 'string' && oc.home ? toAbsolute(oc.home, os.homedir()) : '',
-    binPath: typeof oc.binPath === 'string' && oc.binPath ? toAbsolute(oc.binPath, os.homedir()) : null,
-    gatewayUrl: typeof oc.gatewayUrl === 'string' && oc.gatewayUrl ? oc.gatewayUrl : '',
-  };
-}
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -122,15 +98,6 @@ export type ZigrixTaskHistoryRow = {
 
 export type ZigrixOverviewData = {
   generatedAt: string;
-  source?: {
-    indexPath: string;
-    eventsPath: string;
-    specsDir: string;
-    evidenceDir: string;
-    agentsStateDir: string;
-    subagentRunsPath: string;
-    openclawConfigPath: string;
-  };
   updatedAt: string | null;
   bucketCounts: Record<string, number>;
   statusBuckets: Record<string, unknown[]>;
@@ -152,7 +119,6 @@ export type ZigrixOverviewData = {
     title?: string;
   }>;
   taskHistory: ZigrixTaskHistoryRow[];
-  openclawAvailable: boolean;
 };
 
 export type ZigrixTaskDetailData = {
@@ -195,49 +161,7 @@ export type ZigrixTaskDetailData = {
   };
 };
 
-export type ZigrixConversationEventRow = {
-  ts: string | null;
-  event: string | null;
-  status: string | null;
-  actor: string | null;
-  targetAgent: string | null;
-  runId: string | null;
-  sessionKey: string | null;
-};
-
-export type ZigrixConversationStreamMessage = {
-  sessionKey: string;
-  agentId: string;
-  agentName: string;
-  role: string | null;
-  timestamp: number | null;
-  ts: string | null;
-  toolName: string | null;
-  toolCallId: string | null;
-  isError: boolean;
-  content: unknown;
-  raw: LooseRecord;
-};
-
-export type ZigrixSessionHistoryFetchMeta = {
-  sessionKey: string;
-  ok: boolean;
-  messageCount: number;
-  error: string | null;
-};
-
-export type ZigrixTaskConversationData = {
-  generatedAt: string;
-  taskId: string;
-  sessionKeys: string[];
-  stream: ZigrixConversationStreamMessage[];
-  recentEvents: ZigrixConversationEventRow[];
-  sessions: ZigrixSessionHistoryFetchMeta[];
-  openclawAvailable: boolean;
-};
-
 type TaskCliInvoker = (args: string[]) => Promise<LooseRecord>;
-type ToolInvoker = (tool: string, args: LooseRecord) => Promise<unknown>;
 
 // ─── Utilities ────────────────────────────────────────────────────────────────
 
@@ -366,37 +290,6 @@ function normalizeEvent(raw: LooseRecord): ZigrixEvent {
   };
 }
 
-function toOptionalPositiveInteger(value: unknown): number | undefined {
-  const parsed = Number.parseInt(String(value ?? ''), 10);
-  if (!Number.isFinite(parsed) || parsed <= 0) return undefined;
-  return parsed;
-}
-
-// ─── Agent list from zigrix.config.json ──────────────────────────────────────
-
-function readAgentIds(config: ZigrixConfigSnapshot | null): string[] {
-  const agents = config?.agents;
-  if (Array.isArray(agents)) {
-    return agents
-      .map((a) => {
-        if (typeof a === 'string') return a;
-        if (isObject(a)) return toNonEmptyString(a.id) || toNonEmptyString(a.agentId);
-        return null;
-      })
-      .filter((id): id is string => !!id);
-  }
-
-  if (isObject(agents)) {
-    // New config structure: { registry: { "agent-a": {...}, ... }, orchestration: {...} }
-    if (isObject(agents.registry)) {
-      return Object.keys(agents.registry);
-    }
-    // Legacy flat map: { "agent-a": {...}, "agent-b": {...} }
-    return Object.keys(agents);
-  }
-
-  return [];
-}
 
 // ─── Task status inference ────────────────────────────────────────────────────
 
@@ -736,10 +629,13 @@ function adaptCanonicalTaskMeta(meta: LooseRecord, taskEvents: ZigrixEvent[]): L
       assignments,
       submissions,
       acceptedSubmissionId: unit.acceptedSubmissionId ?? null,
-      workPackages: submissions.map((submission) => ({
-        name: submission.id,
-        status: isObject(submission.decision) ? submission.decision.kind : 'SUBMITTED',
-      })),
+      workPackages: submissions.map((submission) => {
+        const decision = isObject(submission.decision) ? submission.decision.kind : null;
+        return {
+          name: submission.id,
+          status: decision === 'APPROVED' ? 'DONE' : decision || 'SUBMITTED',
+        };
+      }),
     };
   });
 
@@ -845,6 +741,29 @@ function parseEvidenceSummary(
     });
   }
 
+  if (merged) {
+    const presentAgents = Array.isArray(merged.presentAgents)
+      ? merged.presentAgents.map(toNonEmptyString).filter((agentId): agentId is string => Boolean(agentId))
+      : [];
+    const items = Array.isArray(merged.items)
+      ? merged.items.filter((item): item is LooseRecord => isObject(item))
+      : [];
+    for (const agentId of presentAgents) {
+      if (agents.some((agent) => agent.agentId === agentId)) continue;
+      const item = items.find((candidate) => toNonEmptyString(candidate.agentId) === agentId);
+      const artifactPath = item ? toNonEmptyString(item.artifactPath) : null;
+      agents.push({
+        file: artifactPath || '_merged.json',
+        path: artifactPath ? path.join(evidenceDir, artifactPath) : merged.path || taskDir,
+        agentId,
+        runId: null,
+        sessionKey: null,
+        sessionId: null,
+        ts: toNonEmptyString(merged.derivedAt),
+      });
+    }
+  }
+
   return {
     exists: true,
     path: taskDir,
@@ -853,477 +772,6 @@ function parseEvidenceSummary(
   };
 }
 
-// ─── Session Resolution ───────────────────────────────────────────────────────
-
-function getAgentFromSessionKey(sessionKey: string): string | null {
-  const matched = sessionKey.match(/^agent:([^:]+):/);
-  return matched?.[1] || null;
-}
-
-function parseAgentSubagentSessionKey(
-  sessionKey: string,
-): { agentId: string; sessionId: string } | null {
-  const matched = sessionKey.match(/^agent:([^:]+):subagent:([^:\s]+)$/);
-  if (!matched) return null;
-  return { agentId: matched[1], sessionId: matched[2] };
-}
-
-function collectEventFieldCandidates(
-  events: ZigrixEvent[],
-  fieldNames: string[],
-): string[] {
-  const keys = new Set<string>();
-  for (const event of events) {
-    for (const fieldName of fieldNames) {
-      const candidate = toNonEmptyString((event as LooseRecord)[fieldName]);
-      if (candidate) keys.add(candidate);
-    }
-  }
-  return Array.from(keys);
-}
-
-function parseTaskMetaSessionMap(
-  taskId: string,
-  specsDir: string,
-): {
-  sessionKeys: Set<string>;
-  sessionToAgent: Map<string, string>;
-  metaSessionIdMap: Map<string, string>;
-} {
-  const metaPath = path.join(specsDir, `${taskId}.meta.json`);
-  const meta = readJson(metaPath, {});
-  const sessionKeys = new Set<string>();
-  const sessionToAgent = new Map<string, string>();
-  const metaSessionIdMap = new Map<string, string>();
-  const canonicalOrchestrator = isObject(meta.orchestrator) ? meta.orchestrator : {};
-  const orchestratorId =
-    toNonEmptyString(canonicalOrchestrator.agentId) ??
-    toNonEmptyString(meta.orchestratorId);
-
-  const bindSession = (sessionKey: unknown, agentId?: string | null, sessionId?: string | null) => {
-    const normalizedSessionKey = toNonEmptyString(sessionKey);
-    if (!normalizedSessionKey) return;
-    sessionKeys.add(normalizedSessionKey);
-    const fromSession = getAgentFromSessionKey(normalizedSessionKey);
-    const normalizedAgent = agentId || fromSession;
-    if (normalizedAgent) sessionToAgent.set(normalizedSessionKey, normalizedAgent);
-    if (sessionId) metaSessionIdMap.set(normalizedSessionKey, sessionId);
-  };
-
-  bindSession(
-    canonicalOrchestrator.sessionKey ?? meta.orchestratorSessionKey,
-    orchestratorId,
-    toNonEmptyString(canonicalOrchestrator.sessionId) ??
-      toNonEmptyString(meta.orchestratorSessionId),
-  );
-
-  if (Array.isArray(meta.units)) {
-    for (const unit of meta.units) {
-      if (!isObject(unit) || !Array.isArray(unit.assignments)) continue;
-      for (const assignment of unit.assignments) {
-        if (!isObject(assignment)) continue;
-        bindSession(
-          assignment.sessionKey,
-          toNonEmptyString(assignment.agentId),
-          toNonEmptyString(assignment.sessionId),
-        );
-      }
-    }
-  }
-
-  if (isObject(meta.workerSessions)) {
-    for (const [agentId, raw] of Object.entries(meta.workerSessions)) {
-      if (!isObject(raw)) continue;
-      bindSession(raw.sessionKey, agentId, toNonEmptyString(raw.sessionId));
-    }
-  }
-
-  return { sessionKeys, sessionToAgent, metaSessionIdMap };
-}
-
-function collectEvidenceSessionMap(
-  taskId: string,
-  evidenceDir: string,
-): { sessionKeys: Set<string>; sessionToAgent: Map<string, string> } {
-  const taskDir = path.join(evidenceDir, taskId);
-  const sessionKeys = new Set<string>();
-  const sessionToAgent = new Map<string, string>();
-
-  if (!fs.existsSync(taskDir)) return { sessionKeys, sessionToAgent };
-
-  const files = fs.readdirSync(taskDir).filter((f) => f.endsWith('.json'));
-  for (const file of files) {
-    if (file === '_merged.json') continue;
-    const fullPath = path.join(taskDir, file);
-    const data = readJson(fullPath, {});
-    const sessionKey = toNonEmptyString(data.sessionKey);
-    const agentId = toNonEmptyString(data.agentId) || file.replace(/\.json$/, '');
-    if (sessionKey) {
-      sessionKeys.add(sessionKey);
-      if (agentId) sessionToAgent.set(sessionKey, agentId);
-    }
-  }
-
-  return { sessionKeys, sessionToAgent };
-}
-
-function resolveSessionIdMap(
-  agentsStateDir: string,
-  agentIds: string[],
-  sessionKeys: string[],
-): Map<string, string> {
-  if (sessionKeys.length === 0) return new Map();
-  const sessionKeySet = new Set(sessionKeys);
-  const result = new Map<string, string>();
-
-  for (const agentId of agentIds) {
-    try {
-      const sessionsJsonPath = path.join(agentsStateDir, agentId, 'sessions', 'sessions.json');
-      const raw = fs.readFileSync(sessionsJsonPath, 'utf-8');
-      const data = JSON.parse(raw) as unknown;
-      if (!isObject(data)) continue;
-      for (const [sessionKey, entry] of Object.entries(data)) {
-        if (!sessionKeySet.has(sessionKey)) continue;
-        if (!isObject(entry)) continue;
-        const sessionId = toNonEmptyString((entry as LooseRecord).sessionId);
-        if (sessionId) result.set(sessionKey, sessionId);
-      }
-    } catch {
-      // skip
-    }
-  }
-
-  // Fallback: for unresolved session keys, check deleted session files
-  // Deleted files follow the pattern: <sessionId>.jsonl.deleted.*
-  const unresolvedKeys = sessionKeys.filter((sk) => !result.has(sk));
-  if (unresolvedKeys.length > 0) {
-    for (const sessionKey of unresolvedKeys) {
-      const parsed = parseAgentSubagentSessionKey(sessionKey);
-      if (!parsed) continue;
-      // The sessionId from the key itself is a valid candidate
-      const candidateSessionId = parsed.sessionId;
-      const sessionsDir = path.join(agentsStateDir, parsed.agentId, 'sessions');
-      try {
-        if (!fs.existsSync(sessionsDir)) continue;
-        const prefix = `${candidateSessionId}.jsonl`;
-        // Check for active file or any deleted variant
-        const hasFile = fs.existsSync(path.join(sessionsDir, prefix)) ||
-          fs.readdirSync(sessionsDir).some((name) => name.startsWith(`${prefix}.deleted.`));
-        if (hasFile) {
-          result.set(sessionKey, candidateSessionId);
-        }
-      } catch {
-        // skip
-      }
-    }
-  }
-
-  return result;
-}
-
-function resolveTaskSessionKeys(
-  taskId: string,
-  events: ZigrixEvent[],
-  specsDir: string,
-  evidenceDir: string,
-  agentsStateDir: string,
-  agentIds: string[],
-): {
-  sessionKeys: string[];
-  sessionToAgent: Map<string, string>;
-  sessionIdMap: Map<string, string>;
-} {
-  const taskEvents = events.filter((e) => e.taskId === taskId);
-  const metaSessions = parseTaskMetaSessionMap(taskId, specsDir);
-  const evidenceSessions = collectEvidenceSessionMap(taskId, evidenceDir);
-  const merged = new Set<string>([
-    ...Array.from(metaSessions.sessionKeys),
-    ...Array.from(evidenceSessions.sessionKeys),
-  ]);
-  const sessionToAgent = new Map<string, string>([
-    ...Array.from(metaSessions.sessionToAgent.entries()),
-    ...Array.from(evidenceSessions.sessionToAgent.entries()),
-  ]);
-
-  const bindSession = (sessionKey: string, agentId?: string | null) => {
-    merged.add(sessionKey);
-    const fromSession = getAgentFromSessionKey(sessionKey);
-    const normalizedAgent = agentId || fromSession;
-    if (normalizedAgent) sessionToAgent.set(sessionKey, normalizedAgent);
-  };
-
-  const fromEventSessionFields = collectEventFieldCandidates(taskEvents, [
-    'sessionKey',
-    'session_key',
-    'parentSessionKey',
-    'parent_session_key',
-  ]);
-  for (const sk of fromEventSessionFields) bindSession(sk);
-
-  const workerEvents = taskEvents.filter((e) =>
-    ['worker_dispatched', 'worker_done'].includes(String(e.event || e.action || '')),
-  );
-  for (const event of workerEvents) {
-    const agentId =
-      toNonEmptyString(event.targetAgent) ||
-      toNonEmptyString(event.agentId) ||
-      toNonEmptyString(event.actor);
-    const sk =
-      toNonEmptyString(event.sessionKey) ||
-      toNonEmptyString(event.session_key) ||
-      toNonEmptyString((event as LooseRecord).childSessionKey);
-    if (sk) bindSession(sk, agentId);
-  }
-
-  const sessionIdMap = resolveSessionIdMap(agentsStateDir, agentIds, Array.from(merged));
-  metaSessions.metaSessionIdMap.forEach((sid, sk) => {
-    if (!sessionIdMap.has(sk)) sessionIdMap.set(sk, sid);
-  });
-
-  return { sessionKeys: Array.from(merged), sessionToAgent, sessionIdMap };
-}
-
-function listDeletedSessionFiles(
-  agentsStateDir: string,
-  agentId: string,
-  sessionId: string,
-): string[] {
-  const sessionsDir = path.join(agentsStateDir, agentId, 'sessions');
-  if (!fs.existsSync(sessionsDir)) return [];
-
-  const prefix = `${sessionId}.jsonl.deleted.`;
-  try {
-    return fs
-      .readdirSync(sessionsDir)
-      .filter((name) => name.startsWith(prefix))
-      .sort((a, b) => b.localeCompare(a))
-      .map((name) => path.join(sessionsDir, name));
-  } catch {
-    return [];
-  }
-}
-
-function findSessionFile(
-  agentsStateDir: string,
-  agentId: string,
-  sessionId: string,
-): { filePath: string; source: 'active' | 'deleted' } | null {
-  const sessionsDir = path.join(agentsStateDir, agentId, 'sessions');
-  if (!fs.existsSync(sessionsDir)) return null;
-
-  const activePath = path.join(sessionsDir, `${sessionId}.jsonl`);
-  if (fs.existsSync(activePath)) return { filePath: activePath, source: 'active' };
-
-  const deletedFiles = listDeletedSessionFiles(agentsStateDir, agentId, sessionId);
-  if (deletedFiles.length === 0) return null;
-
-  return { filePath: deletedFiles[0], source: 'deleted' };
-}
-
-function readJsonlMessages(filePath: string): LooseRecord[] {
-  const raw = safeReadText(filePath);
-  if (!raw.trim()) return [];
-
-  const messages: LooseRecord[] = [];
-  for (const line of raw.split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    try {
-      const parsed = JSON.parse(line) as unknown;
-      if (!isObject(parsed)) continue;
-      if (parsed.type !== 'message') continue;
-      const inner = isObject(parsed.message) ? (parsed.message as LooseRecord) : parsed;
-      messages.push({
-        id: toNonEmptyString(parsed.id),
-        parentId: toNonEmptyString(parsed.parentId),
-        role: toNonEmptyString(inner.role),
-        content: inner.content,
-        timestamp: toTimestampMs(parsed) ?? toNonEmptyString(parsed.ts),
-      });
-    } catch {
-      // skip
-    }
-  }
-  return messages;
-}
-
-function readSessionMessagesFromFile(
-  agentsStateDir: string,
-  sessionKey: string,
-  sessionIdMap: Map<string, string>,
-): { messages: LooseRecord[]; filePath: string | null } | null {
-  const parsed = parseAgentSubagentSessionKey(sessionKey);
-  if (!parsed) return null;
-
-  const resolvedSessionId = sessionIdMap.get(sessionKey) ?? parsed.sessionId;
-  let matched = findSessionFile(agentsStateDir, parsed.agentId, resolvedSessionId);
-
-  if (!matched && resolvedSessionId !== parsed.sessionId) {
-    matched = findSessionFile(agentsStateDir, parsed.agentId, parsed.sessionId);
-  }
-
-  if (!matched) return null;
-
-  return {
-    messages: readJsonlMessages(matched.filePath),
-    filePath: matched.filePath,
-  };
-}
-
-function toTimestampMs(rawMessage: LooseRecord): number | null {
-  const ts = rawMessage.timestamp;
-  if (typeof ts === 'number' && Number.isFinite(ts)) return ts;
-  if (typeof ts === 'string') {
-    const asNumber = Number(ts);
-    if (Number.isFinite(asNumber)) return asNumber;
-    const asDate = Date.parse(ts);
-    if (Number.isFinite(asDate)) return asDate;
-  }
-  const tsRaw = rawMessage.ts;
-  if (typeof tsRaw === 'string') {
-    const asDate = Date.parse(tsRaw);
-    if (Number.isFinite(asDate)) return asDate;
-  }
-  return null;
-}
-
-function extractMessageText(content: unknown): string {
-  if (typeof content === 'string') return content;
-  if (!Array.isArray(content)) return '';
-  return content
-    .map((item) => {
-      if (!item || typeof item !== 'object') return '';
-      const row = item as LooseRecord;
-      if (typeof row.text === 'string') return row.text;
-      if (typeof row.thinking === 'string') return row.thinking;
-      return '';
-    })
-    .filter(Boolean)
-    .join('\n');
-}
-
-function isDuplicateWorkerCompletionAnnounce(_sessionKey: string, message: LooseRecord): boolean {
-  const role = toNonEmptyString(message.role);
-  const text = extractMessageText(message.content).trim();
-  if (!text) return false;
-  if (role === 'assistant' && text === 'NO_REPLY') return true;
-  if (role !== 'user') return false;
-  const normalized = text.toLowerCase();
-  return normalized.includes('internal task completion event') && normalized.includes('source: subagent');
-}
-
-function flattenConversationStream(
-  sessionRows: Array<{ sessionKey: string; messages: LooseRecord[] }>,
-  sessionToAgent: Map<string, string>,
-): ZigrixConversationStreamMessage[] {
-  const flattened = sessionRows.flatMap(({ sessionKey, messages }, sessionIdx) =>
-    messages
-      .filter((message) => !isDuplicateWorkerCompletionAnnounce(sessionKey, message))
-      .map((message, idx) => {
-        const timestamp = toTimestampMs(message);
-        const ts = timestamp ? new Date(timestamp).toISOString() : toNonEmptyString(message.ts);
-        const agentId =
-          sessionToAgent.get(sessionKey) || getAgentFromSessionKey(sessionKey) || 'unknown';
-        return {
-          __sortTs: timestamp ?? Number.MAX_SAFE_INTEGER,
-          __sessionIdx: sessionIdx,
-          __sortIdx: idx,
-          row: {
-            sessionKey,
-            agentId,
-            agentName: agentId,
-            role: toNonEmptyString(message.role),
-            timestamp,
-            ts,
-            toolName: toNonEmptyString(message.toolName),
-            toolCallId: toNonEmptyString(message.toolCallId),
-            isError: Boolean(message.isError),
-            content: message.content,
-            raw: message,
-          } satisfies ZigrixConversationStreamMessage,
-        };
-      }),
-  );
-
-  return flattened
-    .sort((a, b) => {
-      const tsDiff = a.__sortTs - b.__sortTs;
-      if (tsDiff !== 0) return tsDiff;
-      const sessionDiff = a.__sessionIdx - b.__sessionIdx;
-      if (sessionDiff !== 0) return sessionDiff;
-      return a.__sortIdx - b.__sortIdx;
-    })
-    .map((item) => item.row);
-}
-
-function buildTaskRecentEvents(
-  taskId: string,
-  events: ZigrixEvent[],
-): ZigrixConversationEventRow[] {
-  return sortByTsDesc(events)
-    .filter((e) => e.taskId === taskId)
-    .map((e) => ({
-      ts: e.ts || null,
-      event: e.event || e.action || null,
-      status: e.status || null,
-      actor: e.actor || e.agentId || null,
-      targetAgent: toNonEmptyString(e.targetAgent) || toNonEmptyString(e.agentId),
-      runId: toNonEmptyString(e.runId),
-      sessionKey: toNonEmptyString(e.sessionKey),
-    }));
-}
-
-// ─── Gateway Invoker ─────────────────────────────────────────────────────────
-
-function buildGatewayInvoker(options?: {
-  gatewayUrl?: string;
-  gatewayToken?: string;
-  fetchImpl?: typeof fetch;
-}): ToolInvoker {
-  const url =
-    options?.gatewayUrl ||
-    process.env.OPENCLAW_GATEWAY_URL ||
-    FALLBACK_GATEWAY_URL;
-  const token = options?.gatewayToken || process.env.OPENCLAW_GATEWAY_TOKEN || null;
-  const fetchImpl = options?.fetchImpl || fetch;
-  const endpoint = `${url.replace(/\/+$/, '')}/tools/invoke`;
-
-  return async (tool: string, args: LooseRecord) => {
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (token) headers.Authorization = `Bearer ${token}`;
-
-    const response = await fetchImpl(endpoint, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ tool, args }),
-    });
-
-    const bodyText = await response.text();
-    let parsed: unknown = null;
-    if (bodyText.trim()) {
-      try {
-        parsed = JSON.parse(bodyText) as unknown;
-      } catch {
-        parsed = null;
-      }
-    }
-
-    if (!response.ok) {
-      const message =
-        isObject(parsed) &&
-        isObject(parsed.error) &&
-        typeof parsed.error.message === 'string'
-          ? parsed.error.message
-          : bodyText.slice(0, 500) || `HTTP ${response.status}`;
-      throw new Error(`gateway_invoke_failed(${response.status}): ${message}`);
-    }
-
-    if (!isObject(parsed) || parsed.ok !== true) {
-      throw new Error('gateway_invoke_failed: invalid_response');
-    }
-
-    return parsed.result;
-  };
-}
 
 // ─── createStoreError ─────────────────────────────────────────────────────────
 
@@ -1425,68 +873,27 @@ function buildTaskCliInvoker(params: {
 
 export function createZigrixStore(options?: {
   zigrixHome?: string;
-  agentsStateDir?: string;
-  subagentRunsPath?: string;
-  openclawConfigPath?: string;
-  gatewayUrl?: string;
-  gatewayToken?: string;
-  sessionsHistoryLimit?: number;
-  invokeTool?: ToolInvoker;
-  fetchImpl?: typeof fetch;
   taskCliEntryPath?: string;
   invokeTaskCli?: TaskCliInvoker;
 }) {
   const zigrixHome = options?.zigrixHome || getCanonicalConfigHome();
   const zigrixConfig = readZigrixConfigSnapshot(zigrixHome);
   const statePaths = resolveZigrixStatePaths(zigrixHome, zigrixConfig);
-
-  // Read openclaw integration config from zigrix config (set during onboard)
-  const zigrixOcConfig = readZigrixOpenClawConfig(zigrixConfig);
-  const resolvedOpenClawHome = zigrixOcConfig?.home || process.env.OPENCLAW_HOME || path.join(os.homedir(), '.openclaw');
-  const resolvedAgentsDir = options?.agentsStateDir || process.env.OPENCLAW_AGENTS_DIR || path.join(resolvedOpenClawHome, 'agents');
-
   const paths = {
     zigrixHome: statePaths.baseDir,
     indexPath: statePaths.indexPath,
     eventsPath: statePaths.eventsPath,
     specsDir: statePaths.specsDir,
     evidenceDir: statePaths.evidenceDir,
-    agentsStateDir: resolvedAgentsDir,
-    subagentRunsPath:
-      options?.subagentRunsPath || process.env.OPENCLAW_SUBAGENT_RUNS_PATH || DEFAULT_SUBAGENT_RUNS_PATH,
-    openclawConfigPath:
-      options?.openclawConfigPath || process.env.OPENCLAW_CONFIG_PATH || path.join(resolvedOpenClawHome, 'openclaw.json'),
-    openclawBinPath: zigrixOcConfig?.binPath || null,
   };
-
-  // Use gateway URL from zigrix config (set during onboard) as fallback
-  const resolvedGatewayUrl = options?.gatewayUrl || process.env.OPENCLAW_GATEWAY_URL || zigrixOcConfig?.gatewayUrl || FALLBACK_GATEWAY_URL;
-
-  const invokeTool =
-    options?.invokeTool ||
-    buildGatewayInvoker({
-      gatewayUrl: resolvedGatewayUrl,
-      gatewayToken: options?.gatewayToken,
-      fetchImpl: options?.fetchImpl,
-    });
   const invokeTaskCli = options?.invokeTaskCli || buildTaskCliInvoker({
     cliEntryPath: options?.taskCliEntryPath,
     zigrixHome,
   });
 
-  const sessionsHistoryLimit = toOptionalPositiveInteger(
-    options?.sessionsHistoryLimit ?? process.env.SESSIONS_HISTORY_LIMIT,
-  );
-
-  // Dynamically read agent IDs from config
-  function getAgentIds(): string[] {
-    return readAgentIds(zigrixConfig);
-  }
-
   function loadOverview(): ZigrixOverviewData {
     const index = normalizeIndex(readJson(paths.indexPath, {}));
     const events = readJsonl(paths.eventsPath);
-    const agentIds = getAgentIds();
 
     const bucketCounts = Object.fromEntries(
       Object.entries(index.statusBuckets).map(([status, rows]) => [
@@ -1519,27 +926,10 @@ export function createZigrixStore(options?: {
         targetAgent: e.targetAgent || e.agentId,
         title: e.title,
       }));
-
     const taskHistory = buildTaskHistory(events, paths.specsDir);
-
-    // Suppress unused variable warning
-    void agentIds;
 
     return {
       generatedAt: new Date().toISOString(),
-      ...(process.env.NODE_ENV === 'development'
-        ? {
-            source: {
-              indexPath: paths.indexPath,
-              eventsPath: paths.eventsPath,
-              specsDir: paths.specsDir,
-              evidenceDir: paths.evidenceDir,
-              agentsStateDir: paths.agentsStateDir,
-              subagentRunsPath: paths.subagentRunsPath,
-              openclawConfigPath: paths.openclawConfigPath,
-            },
-          }
-        : {}),
       updatedAt: index.updatedAt,
       bucketCounts,
       statusBuckets: index.statusBuckets,
@@ -1548,7 +938,6 @@ export function createZigrixStore(options?: {
       ),
       recentEvents,
       taskHistory,
-      openclawAvailable: true,
     };
   }
 
@@ -1568,118 +957,38 @@ export function createZigrixStore(options?: {
     };
   }
 
-  async function loadTaskConversation(taskId: string): Promise<ZigrixTaskConversationData> {
-    const events = readJsonl(paths.eventsPath);
-    const agentIds = getAgentIds();
-    const sessionMeta = resolveTaskSessionKeys(
-      taskId,
-      events,
-      paths.specsDir,
-      paths.evidenceDir,
-      paths.agentsStateDir,
-      agentIds,
+  async function loadTaskConversation(taskId: string): Promise<ZigrixRoomConversationData> {
+    const roomRows = await supervisorClient.listRooms({ taskId });
+    const rooms = await Promise.all(
+      roomRows
+        .sort((a, b) => a.roomId.localeCompare(b.roomId))
+        .map(({ roomId }) => supervisorClient.projectRoom({ roomId })),
     );
-    const sessionKeys = sessionMeta.sessionKeys;
-    const recentEvents = buildTaskRecentEvents(taskId, events);
-
-    const sessionFetchResults = await Promise.all(
-      sessionKeys.map(async (sessionKey) => {
-        let gatewayError: string | null = null;
-
-        // Selected-task conversation should prefer full local session history when available.
-        // Gateway history can be partial/recent-only, which breaks cross-session ordering.
-        try {
-          const local = readSessionMessagesFromFile(paths.agentsStateDir, sessionKey, sessionMeta.sessionIdMap);
-          if (local && local.messages.length > 0) {
-            return {
-              sessionKey,
-              ok: true,
-              messageCount: local.messages.length,
-              error: null,
-              messages: local.messages,
-              gatewayError,
-            };
-          }
-        } catch (error) {
-          gatewayError = String((error as Error)?.message || error);
-        }
-
-        // Fallback: gateway history for non-file-backed or currently unavailable sessions.
-        try {
-          const request: Record<string, unknown> = {
-            sessionKey,
-            includeTools: true,
-          };
-          if (sessionsHistoryLimit) request.limit = sessionsHistoryLimit;
-
-          const result = await invokeTool('sessions_history', request);
-          const resultObj = isObject(result) ? result : {};
-          const detailsObj = isObject(resultObj.details)
-            ? (resultObj.details as LooseRecord)
-            : {};
-          const rows = Array.isArray(detailsObj.messages)
-            ? detailsObj.messages
-            : Array.isArray(resultObj.messages)
-            ? resultObj.messages
-            : [];
-          const messages = rows.filter((row): row is LooseRecord => isObject(row));
-
-          return {
-            sessionKey,
-            ok: true,
-            messageCount: messages.length,
-            error: null,
-            messages,
-            gatewayError,
-          };
-        } catch (error) {
-          gatewayError = String((error as Error)?.message || error);
-          return {
-            sessionKey,
-            ok: false,
-            messageCount: 0,
-            error: gatewayError,
-            messages: [] as LooseRecord[],
-            gatewayError,
-          };
-        }
-      }),
-    );
-
-    const stream = flattenConversationStream(sessionFetchResults, sessionMeta.sessionToAgent);
-    const sessions: ZigrixSessionHistoryFetchMeta[] = sessionFetchResults.map((item) => ({
-      sessionKey: item.sessionKey,
-      ok: item.ok,
-      messageCount: item.messageCount,
-      error: item.error,
-    }));
-
-    const openclawAvailable =
-      sessionFetchResults.some((item) => item.ok) ||
-      sessionFetchResults.every((item) => item.gatewayError === null);
 
     return {
       generatedAt: new Date().toISOString(),
       taskId,
-      sessionKeys,
-      stream,
-      recentEvents,
-      sessions,
-      openclawAvailable,
+      rooms,
     };
   }
 
-  async function cancelTask(taskId: string): Promise<{
-    ok: true;
-    killedSessions: string[];
-    failedSessions: string[];
-  }> {
+  async function getTaskRoomSignature(taskId: string): Promise<string> {
+    const roomRows = await supervisorClient.listRooms({ taskId });
+    return roomRows
+      .sort((a, b) => a.roomId.localeCompare(b.roomId))
+      .map(({ roomId, leaseEpoch, eventCount, steerCount }) =>
+        `${roomId}:${leaseEpoch}:${eventCount}:${steerCount}`)
+      .join('|');
+  }
+
+  async function cancelTask(taskId: string): Promise<{ ok: true; requestId: string }> {
+    const commandId = `dashboard-cancel-${crypto.randomUUID()}`;
     const request = await invokeTaskCli([
       'task',
       'block-request',
       taskId,
       '--command-id',
-      `dashboard-cancel-${crypto.randomUUID()}`,
+      commandId,
       '--reason',
       'user_cancelled',
       '--json',
@@ -1688,97 +997,19 @@ export function createZigrixStore(options?: {
       throw createStoreError('cli_invalid_response', 'zigrix block-request did not commit');
     }
 
-    const events = readJsonl(paths.eventsPath);
-    const agentIds = getAgentIds();
-    const { sessionKeys } = resolveTaskSessionKeys(
-      taskId,
-      events,
-      paths.specsDir,
-      paths.evidenceDir,
-      paths.agentsStateDir,
-      agentIds,
-    );
-    const killedSessions: string[] = [];
-    const failedSessions: string[] = [];
-    const failureMessages: Record<string, string> = {};
-
-    for (const sessionKey of sessionKeys) {
-      try {
-        const result = await invokeTool('subagents', { action: 'kill', target: sessionKey });
-        if (
-          isObject(result) &&
-          (result.ok === false || result.status === 'error' || result.status === 'failed')
-        ) {
-          throw new Error(
-            isObject(result.error) && typeof result.error.message === 'string'
-              ? result.error.message
-              : 'subagent kill reported failure',
-          );
-        }
-        killedSessions.push(sessionKey);
-      } catch (error) {
-        failedSessions.push(sessionKey);
-        failureMessages[sessionKey] = error instanceof Error ? error.message : String(error);
-      }
-    }
-
-    if (failedSessions.length > 0) {
-      const error = createStoreError(
-        'session_kill_failed',
-        `Block request committed, but ${failedSessions.length} session kill(s) failed`,
-      ) as Error & {
-        killedSessions?: string[];
-        failedSessions?: string[];
-        failureMessages?: Record<string, string>;
-      };
-      error.killedSessions = killedSessions;
-      error.failedSessions = failedSessions;
-      error.failureMessages = failureMessages;
-      throw error;
-    }
-
-    return { ok: true, killedSessions, failedSessions };
+    return {
+      ok: true,
+      requestId: crypto.createHash('sha256').update(`zigrix-task-event-v1\0${commandId}`).digest('hex'),
+    };
   }
 
-  function getTaskSessionFilePaths(taskId: string): string[] {
-    const events = readJsonl(paths.eventsPath);
-    const agentIds = getAgentIds();
-    const { sessionKeys, sessionIdMap } = resolveTaskSessionKeys(
-      taskId,
-      events,
-      paths.specsDir,
-      paths.evidenceDir,
-      paths.agentsStateDir,
-      agentIds,
-    );
-
-    const filePaths = new Set<string>();
-
-    for (const sessionKey of sessionKeys) {
-      const parsed = parseAgentSubagentSessionKey(sessionKey);
-      if (!parsed) continue;
-
-      const candidateSessionIds = [sessionIdMap.get(sessionKey), parsed.sessionId]
-        .filter((sessionId): sessionId is string => Boolean(sessionId));
-
-      for (const sessionId of new Set(candidateSessionIds)) {
-        const activePath = path.join(paths.agentsStateDir, parsed.agentId, 'sessions', `${sessionId}.jsonl`);
-        filePaths.add(activePath);
-        for (const deletedPath of listDeletedSessionFiles(paths.agentsStateDir, parsed.agentId, sessionId)) {
-          filePaths.add(deletedPath);
-        }
-      }
-    }
-
-    return Array.from(filePaths);
-  }
 
   return {
     paths,
     loadOverview,
     loadTaskDetail,
     loadTaskConversation,
+    getTaskRoomSignature,
     cancelTask,
-    getTaskSessionFilePaths,
   };
 }

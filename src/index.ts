@@ -22,7 +22,14 @@ import {
   setValueAtPath,
 } from './config/mutate.js';
 import { defaultConfig, resolveAbsolutePath } from './config/defaults.js';
-import { getConfigValue, loadConfig, writeConfigFile, writeDefaultConfig } from './config/load.js';
+import {
+  createPreMajorConfigBackup,
+  getConfigValue,
+  LegacyConfigRequiresReonboardError,
+  loadConfig,
+  writeConfigFile,
+  writeDefaultConfig,
+} from './config/load.js';
 import type { ZigrixConfig } from './config/schema.js';
 import { zigrixConfigJsonSchema } from './config/schema.js';
 import { gatherDoctor, gatherDoctorFailure, renderDoctorText } from './doctor.js';
@@ -36,6 +43,9 @@ import { renderReport } from './orchestration/report.js';
 import { listRules, renderTemplate, validateRules, type TemplateKind } from './rules/templates.js';
 import { runWorkflow, summarizeRun } from './runner/run.js';
 import { loadRunRecord } from './runner/store.js';
+import { readRoomEvents } from './state/room-events.js';
+import { startOrAttachSupervisor } from './runtime/supervisor.js';
+import { runScenarioC } from './runtime/scenario.js';
 import { ensureBaseState, resolvePaths } from './state/paths.js';
 import {
   applyStalePolicy,
@@ -135,12 +145,20 @@ class CliInputError extends Error {
   }
 }
 
-function parseIntegerOption(value: unknown, name: string, minimum = 0): number {
+function parseIntegerOption(value: unknown, name: string, minimum = 0, maximum = Number.MAX_SAFE_INTEGER): number {
   const parsed = typeof value === 'number' ? value : Number(value);
-  if (!Number.isSafeInteger(parsed) || parsed < minimum) {
-    throw new CliInputError('invalid_argument', `${name} must be an integer >= ${minimum}`);
+  if (!Number.isSafeInteger(parsed) || parsed < minimum || parsed > maximum) {
+    throw new CliInputError('invalid_argument', `${name} must be an integer between ${minimum} and ${maximum}`);
   }
   return parsed;
+}
+
+function parseScenarioProviders(value: unknown): readonly ['codex' | 'claude', 'codex' | 'claude'] {
+  const parts = String(value ?? '').split(',').map((part) => part.trim());
+  if (parts.length !== 2 || parts.some((part) => part !== 'codex' && part !== 'claude')) {
+    throw new CliInputError('invalid_argument', '--providers must be two comma-separated values from codex|claude');
+  }
+  return [parts[0] as 'codex' | 'claude', parts[1] as 'codex' | 'claude'];
 }
 
 function parseJsonOption(value: unknown, name: string): unknown {
@@ -154,6 +172,7 @@ function parseJsonOption(value: unknown, name: string): unknown {
 
 function taskErrorExitCode(code: string, outcome?: string): number {
   if (code === 'task_not_found' || code === 'unit_not_found' || code === 'request_not_found') return 4;
+  if (code === 'legacy_config_requires_reonboard') return 2;
   if (
     outcome === 'recoverable_in_doubt'
     || outcome === 'in_doubt_conflict'
@@ -164,6 +183,10 @@ function taskErrorExitCode(code: string, outcome?: string): number {
     || code === 'audit_corrupt'
     || code === 'evidence_conflict'
     || code === 'cli_execution_failed'
+    || code === 'provider_auth'
+    || code === 'delivery_unknown'
+    || code === 'runtime_failed'
+    || code === 'native_runtime_failed'
   ) return 5;
   return 3;
 }
@@ -188,6 +211,15 @@ function writeHighLevelResult(payload: Record<string, unknown>): void {
     process.exitCode = taskErrorExitCode(code, outcome);
   }
   writeTaskJson(payload);
+}
+
+function sanitizeTerminalText(value: string): string {
+  return [...value]
+    .filter((character) => {
+      const code = character.codePointAt(0) ?? 0;
+      return character === '\n' || character === '\t' || code >= 0x20 && code !== 0x7f;
+    })
+    .join('');
 }
 
 function eligibleConfiguredAgentIds(config: ZigrixConfig): string[] {
@@ -305,13 +337,6 @@ function resolveCliWorker(taskId: string, options: CliOptions) {
   });
 }
 
-function resolveAgentsStateDir(config: ZigrixConfig): string | null {
-  const configuredHome =
-    typeof config.openclaw.home === 'string' ? config.openclaw.home.trim() : '';
-  const openclawHome = configuredHome || process.env.OPENCLAW_HOME || '';
-  if (!openclawHome) return null;
-  return path.join(openclawHome, 'agents');
-}
 
 function parseVerificationMap(raw: string): { dod: string; test: string } {
   const [dod, test] = raw.split(/=(.*)/s, 2);
@@ -424,6 +449,7 @@ const evidence = program
   .description('Evidence collection and merge operations');
 const report = program.command('report').description('User-facing reporting helpers');
 const pipeline = program.command('pipeline').description('High-level orchestration helpers');
+const runtime = program.command('runtime').description('Native gateway runtime operations');
 
 // ─── onboard ────────────────────────────────────────────────────────────────
 
@@ -440,19 +466,23 @@ program
   )
   .option('--projects-base-dir <path>', 'workspace base directory to persist in zigrix.config.json')
   .option('--orchestrator-id <agentId>', 'set orchestration orchestrator agent id')
-  .option(
-    '--gateway-url <url>',
-    'OpenClaw gateway URL (auto-detected from openclaw.json when available)',
-  )
   .action(async (options) => {
-    const result = await runOnboard({
+    const run = () => runOnboard({
       yes: Boolean(options.yes),
       projectDir: options.projectDir,
       projectsBaseDir: options.projectsBaseDir,
       orchestratorId: options.orchestratorId,
-      gatewayUrl: options.gatewayUrl,
       silent: Boolean(options.json),
     });
+    let result: Awaited<ReturnType<typeof runOnboard>>;
+    try {
+      result = await run();
+    } catch (error) {
+      if (!(error instanceof LegacyConfigRequiresReonboardError)) throw error;
+      createPreMajorConfigBackup();
+      writeDefaultConfig(true);
+      result = await run();
+    }
     printValue(result, options.json ?? true);
     if (result.ok === false) process.exitCode = 5;
   });
@@ -461,10 +491,10 @@ program
 
 program
   .command('configure')
-  .description('Reconfigure agents, rules, PATH, skills, or workspace settings')
+  .description('Reconfigure native rules, PATH, or workspace settings')
   .option(
     '--section <section>',
-    'reconfigure specific section (agents|rules|workspace|path|skills), repeatable',
+    'reconfigure specific section (rules|workspace|path), repeatable',
     (value: string, prev: string[] = []) => [...prev, value],
     [],
   )
@@ -1225,11 +1255,14 @@ task
   .option('--hours <hours>', 'stale threshold hours', '24')
   .option('--apply')
   .option('--reason <reason>', 'block reason', 'stale_timeout')
+  .option('--sessions-dir <path>', 'optional provider session-state directory for session-aware diagnosis')
   .option('--json')
   .action((options) => {
     const loaded = loadRuntime();
     const hours = Number(options.hours);
-    const agentsStateDir = resolveAgentsStateDir(loaded.config);
+    const agentsStateDir = typeof options.sessionsDir === 'string' && options.sessionsDir.trim().length > 0
+      ? path.resolve(options.sessionsDir)
+      : null;
     const preview = findStaleTasks(loaded.paths, hours, {
       agentsStateDir,
       fallbackReason: options.reason,
@@ -1739,6 +1772,160 @@ pipeline
     writeHighLevelResult(payload);
   });
 
+// ─── native runtime ──────────────────────────────────────────────────────────
+
+runtime
+  .command('codex-demo')
+  .description('Run the one-room, two-session Codex native gateway golden path')
+  .requiredOption('--title <title>')
+  .requiredOption('--description <description>')
+  .requiredOption('--prompt <prompt>', 'worker task prompt')
+  .option('--project-dir <path>', 'shared checkout for the W1 demo', process.cwd())
+  .option('--task-id <taskId>')
+  .option('--room-id <roomId>')
+  .option('--codex-bin <path>', 'Codex binary path', process.env.ZIGRIX_CODEX_BIN ?? 'codex')
+  .option(
+    '--codex-arg <arg>',
+    'repeatable Codex app-server argument (defaults to "app-server")',
+    (value: string, prev: string[] = []) => [...prev, value],
+    [],
+  )
+  .option('--timeout-ms <n>', 'Codex request timeout', '120000')
+  .option('--json')
+  .action(async (options) => {
+    const loaded = loadRuntime();
+    const taskId = options.taskId ?? nextTaskId(loaded.paths);
+    const roomId = options.roomId ?? `room-${String(taskId).replace(/[^A-Za-z0-9._-]/g, '-')}`;
+    const timeoutMs = parseIntegerOption(options.timeoutMs, '--timeout-ms', 1, 600_000);
+    const supervisor = await startOrAttachSupervisor(loaded.paths);
+    let seen = 0;
+    let pollingError: unknown;
+    let timer: NodeJS.Timeout | undefined;
+    let payload: Awaited<ReturnType<typeof supervisor.runGoldenPath>> | undefined;
+    let actionError: unknown;
+    const emitEvents = () => {
+      if (options.json || pollingError) return;
+      try {
+        const events = readRoomEvents(loaded.paths.baseDir, roomId);
+        for (const event of events.slice(seen)) {
+          process.stdout.write(`[${event.seq}] ${event.phase} ${JSON.stringify(event.payload)}\n`);
+        }
+        seen = events.length;
+      } catch (error) {
+        pollingError = error;
+        if (timer) clearInterval(timer);
+      }
+    };
+    if (!options.json) timer = setInterval(emitEvents, 100);
+    try {
+      payload = await supervisor.runGoldenPath({
+        title: options.title,
+        description: options.description,
+        workerPrompt: options.prompt,
+        projectDir: path.resolve(options.projectDir),
+        taskId,
+        roomId,
+        codex: {
+          command: options.codexBin,
+          ...(options.codexArg.length > 0 ? { args: options.codexArg } : {}),
+          timeoutMs,
+        },
+      });
+      emitEvents();
+      if (pollingError) throw pollingError;
+    } catch (error) {
+      actionError = error;
+    } finally {
+      if (timer) clearInterval(timer);
+      try {
+        await supervisor.close();
+      } catch (error) {
+        actionError ??= error;
+      }
+    }
+
+    if (actionError || !payload) {
+      const failure = {
+        ok: false,
+        outcome: 'failed',
+        stateMayHaveChanged: true,
+        taskId,
+        roomId,
+        ...(payload ? { taskStatus: payload.taskStatus, lifecycleResult: payload.ok } : {}),
+        error: {
+          code: 'native_runtime_failed',
+          message: actionError instanceof Error ? actionError.message : 'Native runtime failed',
+        },
+      };
+      if (options.json) writeHighLevelResult(failure);
+      else {
+        process.stderr.write(`${failure.error.message}\n`);
+        process.exitCode = 5;
+      }
+      return;
+    }
+
+    if (options.json) {
+      writeHighLevelResult(payload as unknown as Record<string, unknown>);
+    } else {
+      if (payload.report) process.stdout.write(`${sanitizeTerminalText(payload.report)}\n`);
+      process.stdout.write(`task=${payload.taskId} room=${payload.roomId} status=${payload.taskStatus} sessions=${payload.sessionCount}\n`);
+      if (!payload.ok) {
+        process.stderr.write(`${payload.error?.code ?? 'native_runtime_failed'} at ${payload.error?.stage ?? 'runtime'}\n`);
+        process.exitCode = 5;
+      }
+    }
+  });
+runtime
+  .command('scenario-demo')
+  .description('Run the W2 two-room worktree scenario')
+  .option('--repo <path>', 'source repository', process.cwd())
+  .requiredOption('--title <title>')
+  .requiredOption('--description <description>')
+  .requiredOption('--prompt <prompt>', 'worker task prompt')
+  .option('--codex-bin <path>', 'Codex binary path', process.env.ZIGRIX_CODEX_BIN ?? 'codex')
+  .option('--claude-bin <path>', 'Claude binary path', process.env.ZIGRIX_CLAUDE_BIN ?? 'claude')
+  .option('--providers <mix>', 'per-room provider mix, e.g. "codex,claude"', 'codex,claude')
+  .option('--timeout-ms <n>', 'provider request timeout', '120000')
+  .option('--json')
+  .action(async (options) => {
+    const loaded = loadRuntime();
+    const supervisor = await startOrAttachSupervisor(loaded.paths);
+    if (supervisor.attached) {
+      throw new CliInputError('leader_required', 'runtime scenario-demo requires the local leader supervisor; attached supervisors cannot supply runtime services');
+    }
+    try {
+      const timeoutMs = parseIntegerOption(options.timeoutMs, '--timeout-ms', 1, 600_000);
+      const payload = await runScenarioC(loaded.paths, {
+        title: options.title,
+        description: options.description,
+        workerPrompt: options.prompt,
+        repoPath: path.resolve(options.repo),
+        providers: parseScenarioProviders(options.providers),
+        codex: { command: options.codexBin, timeoutMs },
+        claude: { command: options.claudeBin, timeoutMs },
+      }, { supervisor });
+      if (options.json) writeHighLevelResult(payload as unknown as Record<string, unknown>);
+      else for (const room of payload.rooms) {
+        process.stdout.write(`task=${room.taskId} room=${room.roomId} status=${room.taskStatus} sessions=${room.sessionCount}\n`);
+        if (room.error) process.stderr.write(`${room.roomId}: ${room.error.code} at ${room.error.stage}\n`);
+      }
+      if (!payload.ok) process.exitCode = 5;
+    } finally {
+      await supervisor.close();
+    }
+  });
+
+runtime
+  .command('room-tail')
+  .description('Read the authoritative append-only room event log')
+  .requiredOption('--room-id <roomId>')
+  .option('--json')
+  .action((options) => {
+    const events = readRoomEvents(loadRuntime().paths.baseDir, options.roomId);
+    if (options.json) printValue(events, true);
+    else for (const event of events) console.log(`[${event.seq}] ${event.timestamp} ${event.phase} ${JSON.stringify(event.payload)}`);
+  });
 // ─── run / inspect ──────────────────────────────────────────────────────────
 
 program
@@ -1782,7 +1969,14 @@ program
       process.exitCode = 3;
       return;
     }
-    await runDashboard({ port });
+    const loaded = loadRuntime();
+    const supervisor = await startOrAttachSupervisor(loaded.paths);
+    try {
+      const token = fs.readFileSync(supervisor.tokenPath, 'utf8').trim();
+      await runDashboard({ port, supervisorSocket: supervisor.socketPath, supervisorToken: token });
+    } finally {
+      await supervisor.close();
+    }
   });
 
 program.parseAsync(process.argv).catch((error) => {

@@ -22,6 +22,34 @@ export type LoadedConfig = {
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
+export class LegacyConfigRequiresReonboardError extends Error {
+  readonly code = 'legacy_config_requires_reonboard';
+
+  constructor(reason: string) {
+    super(
+      `Detected ${reason}. OpenClaw integration has been removed. Run \`zigrix onboard\` to regenerate this configuration; legacy Tasks remain available read-only.`,
+    );
+    this.name = 'LegacyConfigRequiresReonboardError';
+  }
+}
+
+export function rejectLegacyOpenClawConfig(input: unknown): void {
+  if (!isObject(input)) return;
+
+  if ('openclaw' in input) {
+    throw new LegacyConfigRequiresReonboardError('top-level `openclaw` configuration');
+  }
+
+  const registry = isObject(input.agents) ? input.agents.registry : null;
+  if (
+    (isObject(registry) || Array.isArray(registry))
+    && Object.values(registry).some(
+      (agent) => isObject(agent) && agent.runtime === 'openclaw',
+    )
+  ) {
+    throw new LegacyConfigRequiresReonboardError('an agent with runtime `openclaw`');
+  }
+}
 
 function deepMerge<T>(base: T, override: unknown): T {
   if (!isObject(base) || !isObject(override)) {
@@ -82,12 +110,6 @@ function normalizeConfigPaths(config: ZigrixConfig): ZigrixConfig {
     ? resolvePathLike(configuredWorkspace, resolvedBaseDir, resolveDefaultWorkspaceDir(resolvedBaseDir))
     : resolveDefaultWorkspaceDir(resolvedBaseDir);
 
-  if (typeof copy.openclaw.home === 'string' && copy.openclaw.home.trim().length > 0) {
-    copy.openclaw.home = resolveAbsolutePath(copy.openclaw.home);
-  }
-  if (typeof copy.openclaw.binPath === 'string' && copy.openclaw.binPath.trim().length > 0) {
-    copy.openclaw.binPath = resolveAbsolutePath(copy.openclaw.binPath);
-  }
 
   return copy;
 }
@@ -118,6 +140,7 @@ function applyEnvOverrides(config: ZigrixConfig): ZigrixConfig {
 }
 
 export function normalizeConfig(input: ZigrixConfig): ZigrixConfig {
+  rejectLegacyOpenClawConfig(input);
   const normalized = normalizeConfigPaths(input);
   return zigrixConfigSchema.parse(normalized);
 }
@@ -125,6 +148,7 @@ export function normalizeConfig(input: ZigrixConfig): ZigrixConfig {
 export function loadConfig(options?: { configPath?: string }): LoadedConfig {
   const configPath = resolveConfigPath(options?.configPath);
   const parsed = fs.existsSync(configPath) ? parseConfigFile(configPath) : {};
+  rejectLegacyOpenClawConfig(parsed);
   const defaultBaseDir = resolveBaseDirHint(parsed, resolveCanonicalConfigHome());
   const defaults = buildDefaultConfig(defaultBaseDir) as unknown as ZigrixConfig;
   const merged = deepMerge(structuredClone(defaults), parsed);
@@ -141,12 +165,23 @@ export function writeConfigFile(targetPath: string, config: ZigrixConfig): strin
   return resolvedPath;
 }
 
+export function createPreMajorConfigBackup(configPath = resolveCanonicalConfigPath()): string | null {
+  const resolvedPath = resolveAbsolutePath(configPath);
+  const backupPath = `${resolvedPath}.pre-major.bak`;
+  if (!fs.existsSync(resolvedPath) || fs.existsSync(backupPath)) return null;
+
+  fs.mkdirSync(path.dirname(backupPath), { recursive: true });
+  fs.copyFileSync(resolvedPath, backupPath);
+  return backupPath;
+}
+
 export function writeDefaultConfig(force = false): string {
   const configHome = resolveCanonicalConfigHome();
   const targetPath = resolveCanonicalConfigPath();
   if (fs.existsSync(targetPath) && !force) {
     throw new Error(`config already exists: ${targetPath}`);
   }
+  if (force) createPreMajorConfigBackup(targetPath);
   fs.mkdirSync(configHome, { recursive: true });
   return writeConfigFile(targetPath, buildDefaultConfig(configHome) as unknown as ZigrixConfig);
 }
