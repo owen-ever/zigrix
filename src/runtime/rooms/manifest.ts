@@ -138,7 +138,7 @@ function validateManifest(value: unknown, roomId: string): RoomManifest {
   return structuredClone(manifest as RoomManifest);
 }
 
-export function readRoomManifest(baseDir: string, roomId: string): RoomManifest | undefined {
+export function readRoomManifest(baseDir: string, roomId: string, maximumBytes = Number.MAX_SAFE_INTEGER): RoomManifest | undefined {
   const { rooms, room, manifest } = roomPaths(baseDir, roomId);
   if (fs.existsSync(rooms)) assertDirectory(rooms);
   if (fs.existsSync(room)) assertDirectory(room);
@@ -153,7 +153,16 @@ export function readRoomManifest(baseDir: string, roomId: string): RoomManifest 
   try {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile()) throw new Error(`Unsafe room manifest: ${roomId}`);
-    return validateManifest(JSON.parse(fs.readFileSync(fd, 'utf8')), roomId);
+    if (stat.size > maximumBytes) throw new Error(`Room manifest exceeds read limit: ${roomId}`);
+    const bytes = Buffer.alloc(stat.size);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const read = fs.readSync(fd, bytes, offset, bytes.length - offset, offset);
+      if (read === 0) break;
+      offset += read;
+    }
+    if (offset !== stat.size || fs.fstatSync(fd).size !== stat.size) throw new Error(`Room manifest changed while reading: ${roomId}`);
+    return validateManifest(JSON.parse(bytes.toString('utf8')), roomId);
   } finally {
     fs.closeSync(fd);
   }

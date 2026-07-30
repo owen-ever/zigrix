@@ -221,6 +221,15 @@ function sanitizeTerminalText(value: string): string {
     })
     .join('');
 }
+function sanitizeTerminalField(value: unknown): string {
+  return [...String(value ?? '-')]
+    .filter((character) => {
+      const code = character.codePointAt(0) ?? 0;
+      return code >= 0x20 && code !== 0x7f;
+    })
+    .join('');
+}
+
 
 function eligibleConfiguredAgentIds(config: ZigrixConfig): string[] {
   const participants = new Set(config.agents.orchestration.participants);
@@ -1908,8 +1917,8 @@ runtime
       }, { supervisor });
       if (options.json) writeHighLevelResult(payload as unknown as Record<string, unknown>);
       else for (const room of payload.rooms) {
-        process.stdout.write(`task=${room.taskId} room=${room.roomId} status=${room.taskStatus} sessions=${room.sessionCount}\n`);
-        if (room.error) process.stderr.write(`${room.roomId}: ${room.error.code} at ${room.error.stage}\n`);
+        process.stdout.write(`task=${sanitizeTerminalField(room.taskId)} room=${sanitizeTerminalField(room.roomId)} status=${sanitizeTerminalField(room.taskStatus)} sessions=${room.sessionCount}\n`);
+        if (room.error) process.stderr.write(`${sanitizeTerminalField(room.roomId)}: ${sanitizeTerminalField(room.error.code)} at ${sanitizeTerminalField(room.error.stage)}\n`);
       }
       if (!payload.ok) process.exitCode = 5;
     } finally {
@@ -1960,7 +1969,7 @@ runtime
     for (const row of summary.rows) {
       const worktree = row.worktree ? `${row.worktree.branch} @ ${row.worktree.baseSha.slice(0, 12)}` : '-';
       const blocked = row.blocked ? ` BLOCKED(${row.blocked.reason} at ${row.blocked.stage})` : '';
-      console.log(`${row.roomId}\t${row.taskId}\t${row.taskStatus}\tlease=${row.leaseEpoch}\tsessions=${row.sessions.length}\t${worktree}${blocked}`);
+      console.log(`${sanitizeTerminalField(row.roomId)}\t${sanitizeTerminalField(row.taskId)}\t${sanitizeTerminalField(row.taskStatus)}\tlease=${row.leaseEpoch}\tsessions=${row.sessions.length}\t${sanitizeTerminalField(worktree)}${sanitizeTerminalField(blocked)}`);
     }
     if (summary.truncated) process.stderr.write(`truncated at ${limit} rows\n`);
   });

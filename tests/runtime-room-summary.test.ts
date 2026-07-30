@@ -8,6 +8,7 @@ import { defaultConfig } from '../src/config/defaults.js';
 import { zigrixConfigSchema } from '../src/config/schema.js';
 import { callSupervisorIpc } from '../src/runtime/ipc/client.js';
 import { writeRoomManifest } from '../src/runtime/rooms/manifest.js';
+import { appendSteerJournal, digestSteerIntent, readSteerJournal, steerIdFor } from '../src/runtime/steer/journal.js';
 import { attachSupervisorIfRunning, probeSupervisor, readRoomSummary, startOrAttachSupervisor } from '../src/runtime/supervisor.js';
 import { appendRoomEvent, ensureRoomCreated } from '../src/state/room-events.js';
 import { resolvePaths } from '../src/state/paths.js';
@@ -211,5 +212,114 @@ describe('room.list summary', () => {
     await new Promise((resolve) => setTimeout(resolve, 25));
     expect(closed).toBe(true);
     await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  it('fails closed for oversized manifests and corrupt room event authority', () => {
+    const paths = setup();
+    createRoom(paths.baseDir, 'room-events-illegal', 'TASK-A');
+    createRoom(paths.baseDir, 'room-events-torn', 'TASK-B');
+    fs.appendFileSync(path.join(paths.baseDir, 'rooms', 'room-events-torn', 'events.jsonl'), '{"torn"');
+    const illegalPath = path.join(paths.baseDir, 'rooms', 'room-events-illegal', 'events.jsonl');
+    const initial = JSON.parse(fs.readFileSync(illegalPath, 'utf8')) as Record<string, unknown>;
+    fs.appendFileSync(illegalPath, `${JSON.stringify({ ...initial, seq: 2 })}\n`);
+    fs.mkdirSync(path.join(paths.baseDir, 'rooms', 'room-manifest-large'));
+    fs.writeFileSync(path.join(paths.baseDir, 'rooms', 'room-manifest-large', 'manifest.json'), Buffer.alloc(600 * 1024, ' '));
+
+    const summary = readRoomSummary(paths, { limit: 10 });
+
+    expect(summary.rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ roomId: 'room-events-illegal', diagnostic: 'room_read_failed' }),
+      expect.objectContaining({ roomId: 'room-events-torn', diagnostic: 'room_read_failed' }),
+      expect.objectContaining({ roomId: 'room-manifest-large', diagnostic: 'room_read_failed' }),
+    ]));
+  });
+  it('uses provider recipients rather than scheduler IDs and excludes completed scheduler history', async () => {
+    const paths = setup();
+    const supervisor = await startOrAttachSupervisor(paths);
+    createRoom(paths.baseDir, 'room-session', 'TASK-A');
+    supervisor.scheduler!.enqueue({ id: 'room-session:orchestrator', roomId: 'room-session', provider: 'codex' });
+    const unregister = supervisor.sessions!.register({
+      roomId: 'room-session', taskId: 'TASK-A', recipient: 'codex:live-session', provider: async () => ({ acknowledged: true }),
+    });
+
+    expect((await supervisor.listRooms({ limit: 1 })).rows[0]?.sessions).toEqual([
+      { recipient: 'codex:live-session', provider: 'codex', state: 'RUNNING' },
+    ]);
+
+    unregister();
+    supervisor.scheduler!.complete('room-session:orchestrator');
+    expect((await supervisor.listRooms({ limit: 1 })).rows[0]?.sessions).toEqual([]);
+    await supervisor.close();
+  });
+
+  it('finds filtered rooms beyond the unfiltered candidate limit', () => {
+    const paths = setup();
+    createRoom(paths.baseDir, 'room-a', 'TASK-OTHER');
+    createRoom(paths.baseDir, 'room-z', 'TASK-MATCH');
+
+    expect(readRoomSummary(paths, { taskId: 'TASK-MATCH', limit: 1 })).toMatchObject({
+      rows: [expect.objectContaining({ roomId: 'room-z', taskId: 'TASK-MATCH' })],
+      truncated: false,
+    });
+  });
+
+  it('keeps failed attachment and unsafe runtime paths read-only', async () => {
+    const paths = setup();
+    const runtimeDir = path.join(paths.baseDir, 'runtime');
+    fs.mkdirSync(runtimeDir);
+    fs.writeFileSync(path.join(runtimeDir, 'supervisor.token'), `${'a'.repeat(64)}\n`);
+    const socketPath = path.join(runtimeDir, 'supervisor.sock');
+    const server = net.createServer((socket) => {
+      socket.once('data', (raw) => {
+        const request = JSON.parse(raw.toString()) as { id: string; params: { nonce: string } };
+        const proof = crypto.createHmac('sha256', 'b'.repeat(64)).update(`zigrix-supervisor-v1\0${request.params.nonce}`).digest('hex');
+        socket.end(`${JSON.stringify({ id: request.id, ok: true, result: { nonce: request.params.nonce, proof } })}\n`);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    const before = directoryBytes(paths.baseDir);
+
+    await expect(attachSupervisorIfRunning(paths)).rejects.toThrow(/token mismatch/i);
+
+    expect(directoryBytes(paths.baseDir)).toEqual(before);
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    const linkedSocket = path.join(paths.baseDir, 'outside.sock');
+    fs.writeFileSync(linkedSocket, '');
+    fs.symlinkSync(linkedSocket, socketPath);
+    await expect(attachSupervisorIfRunning(paths)).rejects.toThrow(/unsafe/i);
+    await expect(probeSupervisor(paths)).resolves.toMatchObject({ reachable: false, reason: 'unhealthy' });
+    fs.unlinkSync(socketPath);
+
+    const outside = fs.mkdtempSync('/tmp/zigrix-unsafe-runtime-');
+    cleanups.push(outside);
+    fs.rmSync(runtimeDir, { recursive: true });
+    fs.writeFileSync(path.join(outside, 'supervisor.token'), `${'a'.repeat(64)}\n`);
+    fs.writeFileSync(path.join(outside, 'supervisor.sock'), '');
+    fs.symlinkSync(outside, runtimeDir);
+    await expect(attachSupervisorIfRunning(paths)).rejects.toThrow(/unsafe/i);
+    await expect(probeSupervisor(paths)).resolves.toMatchObject({ reachable: false, reason: 'unhealthy' });
+  });
+
+  it('rejects torn, blank, and gapped steer journals at every read bound', () => {
+    const paths = setup();
+    createRoom(paths.baseDir, 'room-steer', 'TASK-A');
+    const append = (key: string) => appendSteerJournal(paths.baseDir, {
+      roomId: 'room-steer', steerId: steerIdFor('room-steer', key), leaseEpoch: 1, recipient: 'codex:session',
+      actor: 'test', phase: 'intent_durable' as const, at: '2026-01-01T00:00:00.000Z',
+      idempotencyKey: key, digest: digestSteerIntent(key), kind: 'input' as const, payload: { message: key },
+    });
+    append('one');
+    append('two');
+    const journal = path.join(paths.baseDir, 'rooms', 'room-steer', 'steer', 'journal.jsonl');
+    const valid = fs.readFileSync(journal, 'utf8');
+    for (const [, content, pattern] of [
+      ['torn', valid.trimEnd(), /torn_tail/i],
+      ['blank', valid.replace('\n', '\n\n'), /blank_line/i],
+      ['gap', valid.replace('"seq":2', '"seq":3'), /sequence/i],
+    ] as const) {
+      fs.writeFileSync(journal, content);
+      expect(() => readSteerJournal(paths.baseDir, 'room-steer')).toThrow(pattern);
+      expect(() => readSteerJournal(paths.baseDir, 'room-steer', 256 * 1024)).toThrow(pattern);
+      fs.writeFileSync(journal, valid);
+    }
   });
 });

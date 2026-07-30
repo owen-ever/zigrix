@@ -92,10 +92,10 @@ describe('dashboard completed-task behavior regressions', () => {
       { ts: '2026-03-25T01:30:00.000Z', event: 'reported', taskId, actor: 'orch-main' },
     ]);
 
-    supervisor.client.listRooms.mockResolvedValue([
+    supervisor.client.listRooms.mockResolvedValue({ generatedAt: '2026-01-01T00:00:00.000Z', truncated: false, rows: [
       { roomId: 'room-b', taskId, leaseEpoch: 1, eventCount: 1, steerCount: 0 },
       { roomId: 'room-a', taskId, leaseEpoch: 1, eventCount: 1, steerCount: 0 },
-    ]);
+    ] });
     supervisor.client.projectRoom.mockImplementation(async ({ roomId }: { roomId: string }) => ({
       roomId,
       taskId,

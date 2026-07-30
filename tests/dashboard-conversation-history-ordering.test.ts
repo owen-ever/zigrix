@@ -79,10 +79,10 @@ describe('dashboard native room conversation history ordering', () => {
     const taskId = 'DEV-CONV-001';
     writeRoomManifest(home.zigrixHome, 'room-b', taskId);
     writeRoomManifest(home.zigrixHome, 'room-a', taskId);
-    supervisor.client.listRooms.mockResolvedValue([
+    supervisor.client.listRooms.mockResolvedValue({ generatedAt: '2026-01-01T00:00:00.000Z', truncated: false, rows: [
       { roomId: 'room-b', taskId, leaseEpoch: 1, eventCount: 2, steerCount: 2 },
       { roomId: 'room-a', taskId, leaseEpoch: 1, eventCount: 2, steerCount: 2 },
-    ]);
+    ] });
 
     supervisor.client.projectRoom.mockImplementation(async ({ roomId }: { roomId: string }) => ({
       roomId,
@@ -110,9 +110,9 @@ describe('dashboard native room conversation history ordering', () => {
     const taskId = 'DEV-CONV-002';
     const roomId = 'room-long-history';
     writeRoomManifest(home.zigrixHome, roomId, taskId);
-    supervisor.client.listRooms.mockResolvedValue([
+    supervisor.client.listRooms.mockResolvedValue({ generatedAt: '2026-01-01T00:00:00.000Z', truncated: false, rows: [
       { roomId, taskId, leaseEpoch: 1, eventCount: 240, steerCount: 0 },
-    ]);
+    ] });
     const events = Array.from({ length: 240 }, (_, index) => ({
       roomId,
       taskId,

@@ -41,6 +41,14 @@ function createState(): { root: string; paths: ZigrixPaths; loaded: ReturnType<t
 function check(report: Awaited<ReturnType<typeof gatherDoctor>>, id: string) {
   return [...report.static, ...report.live, ...report.graph].find((entry) => entry.id === id);
 }
+function zodLoadFailure(configPath: string): Error {
+  try {
+    loadConfig({ configPath });
+  } catch (error) {
+    return error instanceof Error ? error : new Error(String(error));
+  }
+  throw new Error('Expected configuration loading to fail.');
+}
 
 describe('doctor readiness', () => {
   it('does not create a supervisor socket or leader lock while probing an absent supervisor', async () => {
@@ -51,6 +59,15 @@ describe('doctor readiness', () => {
     expect(fs.existsSync(path.join(paths.baseDir, 'runtime', 'supervisor.sock'))).toBe(false);
     expect(fs.existsSync(path.join(paths.baseDir, '.locks', 'supervisor-leader.lock'))).toBe(false);
   });
+  it('renders successful config and path checks without failure reasons', async () => {
+    const { paths, loaded } = createState();
+
+    const text = renderDoctorText(await gatherDoctor(loaded, paths));
+
+    expect(text).toContain('- config: ok — No issue observed.');
+    expect(text).toContain('- paths: ok — No issue observed.');
+  });
+
 
   it('bounds an unresponsive supervisor socket probe', async () => {
     const { paths, loaded } = createState();
@@ -86,6 +103,25 @@ describe('doctor readiness', () => {
       await supervisor.close();
     }
   });
+  it('reports rejected supervisor authentication without exposing the token', async () => {
+    const { paths, loaded } = createState();
+    const supervisor = await startOrAttachSupervisor(paths);
+    const badToken = 'b'.repeat(64);
+    fs.writeFileSync(supervisor.tokenPath, `${badToken}\n`, { mode: 0o600 });
+    try {
+      const report = await gatherDoctor(loaded, paths);
+
+      expect(check(report, 'supervisor-probe')).toMatchObject({
+        status: 'fail',
+        reason: 'Supervisor authentication was rejected.',
+      });
+      expect(report.live).toEqual([expect.objectContaining({ id: 'supervisor-probe' })]);
+      expect(JSON.stringify(report)).not.toContain(badToken);
+    } finally {
+      await supervisor.close();
+    }
+  });
+
 
   it('isolates a corrupt room manifest to graph readiness', async () => {
     const { paths, loaded } = createState();
@@ -98,6 +134,20 @@ describe('doctor readiness', () => {
     expect(report.static.every((entry) => entry.status !== 'fail')).toBe(true);
     expect(check(report, 'supervisor-probe')).toMatchObject({ status: 'fail' });
   });
+  it('fails graph readiness for a symlinked room entry', async () => {
+    const { root, paths, loaded } = createState();
+    const target = path.join(root, 'room-target');
+    const roomsDir = path.join(paths.baseDir, 'rooms');
+    fs.mkdirSync(target);
+    fs.mkdirSync(roomsDir, { recursive: true });
+    fs.symlinkSync(target, path.join(roomsDir, 'linked-room'));
+
+    const report = await gatherDoctor(loaded, paths);
+
+    expect(check(report, 'room-manifests')).toMatchObject({ status: 'fail' });
+    expect(report.graph.some((entry) => entry.id === 'room-manifests')).toBe(true);
+  });
+
   it('renders readiness sections without exposing the supervisor token', async () => {
     const { paths, loaded } = createState();
     const supervisor = await startOrAttachSupervisor(paths);
@@ -126,6 +176,17 @@ describe('doctor readiness', () => {
     expect(report.static).toEqual([expect.objectContaining({ id: 'config', status: 'fail' })]);
     expect(report.live).toEqual([expect.objectContaining({ reason: expect.stringContaining('Not evaluated') })]);
     expect(report.graph).toEqual([expect.objectContaining({ reason: expect.stringContaining('Not evaluated') })]);
+  });
+  it('preserves the original schema failure in doctor output', () => {
+    const { paths } = createState();
+    const configPath = path.join(paths.baseDir, 'zigrix.config.json');
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    config.paths.evidenceDir = config.paths.tasksDir;
+    fs.writeFileSync(configPath, JSON.stringify(config));
+
+    const report = gatherDoctorFailure(zodLoadFailure(configPath), { configPath });
+
+    expect(report.configConsistency.issues.join('\n')).toContain('evidenceDir collides with tasksDir');
   });
 
   it('keeps the built CLI doctor at exit 0 even when readiness fails', () => {

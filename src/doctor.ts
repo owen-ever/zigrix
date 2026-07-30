@@ -59,37 +59,24 @@ function eligibleByRole(config: ZigrixConfig): Record<string, string[]> {
   return result;
 }
 
-function collectConfigConsistency(config: ZigrixConfig, paths: ZigrixPaths) {
+function collectConfigConsistency(config: ZigrixConfig) {
   const issues: string[] = [];
   const warnings: string[] = [];
-  const pathEntries = Object.entries({ tasksDir: paths.tasksDir, evidenceDir: paths.evidenceDir, promptsDir: paths.promptsDir, runsDir: paths.runsDir, rulesDir: paths.rulesDir, eventsFile: paths.eventsFile, indexFile: paths.indexFile });
-  const seen = new Map<string, string>();
-  for (const [name, rawPath] of pathEntries) {
-    const normalized = path.resolve(rawPath);
-    const previous = seen.get(normalized);
-    if (previous) issues.push(`${name} collides with ${previous}`);
-    else seen.set(normalized, name);
-  }
-
   const eligible = eligibleByRole(config);
   const orchestratorId = config.agents.orchestration.orchestratorId;
   const orchestrator = config.agents.registry[orchestratorId];
   const participantMode = config.agents.orchestration.participants.length > 0;
   const orchestratorEligible = Boolean(orchestrator?.enabled) && orchestrator?.role === 'orchestrator' && !config.agents.orchestration.excluded.includes(orchestratorId) && (!participantMode || config.agents.orchestration.participants.includes(orchestratorId));
   if (!orchestratorEligible) issues.push(`orchestratorId '${orchestratorId}' is not an eligible orchestrator agent`);
-
-  const missingStandardScales = STANDARD_SCALES.filter((scale) => !(scale in config.rules.scales));
-  for (const scale of missingStandardScales) issues.push(`rules.scales is missing '${scale}'`);
   const scaleCoverage: Record<string, ScaleCoverage> = {};
   for (const scale of STANDARD_SCALES) {
     const policy = config.rules.scales[scale];
-    if (!policy) continue;
     const requiredRoles = [...new Set([...BASELINE_REQUIRED_ROLES, ...policy.requiredRoles])];
     const missingEligibleRoles = requiredRoles.filter((role) => (eligible[role] ?? []).length === 0);
     scaleCoverage[scale] = { requiredRoles, eligibleByRole: Object.fromEntries(requiredRoles.map((role) => [role, eligible[role] ?? []])), missingEligibleRoles };
     if (missingEligibleRoles.length) warnings.push(`scale '${scale}' has no eligible agents for required roles: ${missingEligibleRoles.join(', ')}`);
   }
-  return { ok: issues.length === 0, issues, warnings, missingStandardScales, orchestrator: { id: orchestratorId, eligible: orchestratorEligible, presentInRegistry: Boolean(orchestrator), enabled: orchestrator?.enabled === true, participantMode }, scaleCoverage };
+  return { ok: issues.length === 0, issues, warnings, missingStandardScales: [], orchestrator: { id: orchestratorId, eligible: orchestratorEligible, presentInRegistry: Boolean(orchestrator), enabled: orchestrator?.enabled === true, participantMode }, scaleCoverage };
 }
 
 function buildBasePayload(params: { configPath: string; baseDir: string }) {
@@ -128,22 +115,31 @@ function staticReadiness(payload: {
   providerRegistry: { ready: boolean };
   configConsistency: { ok: boolean };
 }): ReadinessCheck[] {
+  const configExists = payload.files.configExists;
+  const configConsistent = payload.configConsistency.ok;
+  const configReady = configExists && configConsistent;
+  const baseDirExists = payload.files.baseDirExists;
+  const baseDirWritable = payload.writeAccess.baseDir;
+  const pathsReady = baseDirExists && baseDirWritable;
   return [
     readinessCheck('node', payload.node.ok ? 'ok' : 'fail', payload.node.ok ? undefined : 'Node.js 22+ is required.'),
-    readinessCheck('config', payload.files.configExists && payload.configConsistency.ok ? 'ok' : 'fail', payload.files.configExists ? 'Configuration is inconsistent.' : 'Configuration file is missing.'),
-    readinessCheck('paths', payload.files.baseDirExists && payload.writeAccess.baseDir ? 'ok' : 'fail', payload.files.baseDirExists ? 'Base directory is not writable.' : 'Base directory is missing.'),
+    readinessCheck('config', configReady ? 'ok' : 'fail', configReady ? undefined : !configExists ? 'Configuration file is missing.' : 'Configuration is inconsistent.'),
+    readinessCheck('paths', pathsReady ? 'ok' : 'fail', pathsReady ? undefined : !baseDirExists ? 'Base directory is missing.' : 'Base directory is not writable.'),
     readinessCheck('rules', payload.rules.count > 0 ? 'ok' : 'warn', payload.rules.count > 0 ? undefined : 'No rule files found.'),
     readinessCheck('provider-registry', payload.providerRegistry.ready ? 'ok' : 'warn', payload.providerRegistry.ready ? undefined : 'No providers are configured.'),
   ];
 }
 
-function liveReadiness(probe: { reachable: boolean; attached: boolean; capabilities: readonly string[] }, latencyMs: number): ReadinessCheck[] {
-  const status = probe.reachable ? 'ok' : 'fail';
-  const reason = probe.reachable ? undefined : 'Supervisor is unreachable.';
+function liveReadiness(probe: Awaited<ReturnType<typeof probeSupervisor>>, latencyMs: number): ReadinessCheck[] {
+  const reason = probe.reachable
+    ? undefined
+    : probe.reason === 'unauthorized'
+      ? 'Supervisor authentication was rejected.'
+      : probe.reason === 'unhealthy'
+        ? 'Supervisor is unhealthy.'
+        : 'Supervisor is unreachable.';
   return [
-    readinessCheck('supervisor-probe', status, reason, latencyMs),
-    readinessCheck('supervisor-attachment', probe.attached ? 'ok' : 'fail', probe.attached ? undefined : 'No supervisor attachment was established.', latencyMs),
-    readinessCheck('supervisor-ipc-capabilities', probe.capabilities.includes('ping') ? 'ok' : 'fail', probe.capabilities.includes('ping') ? undefined : 'Supervisor ping capability is unavailable.', latencyMs),
+    readinessCheck('supervisor-probe', probe.reachable ? 'ok' : 'fail', reason, latencyMs),
   ];
 }
 
@@ -171,7 +167,11 @@ function graphReadiness(paths: ZigrixPaths): ReadinessCheck[] {
     if (fs.existsSync(roomsDir)) {
       const roomsStat = fs.lstatSync(roomsDir);
       if (!roomsStat.isDirectory() || roomsStat.isSymbolicLink()) throw new Error('unsafe');
-      const rooms = fs.readdirSync(roomsDir, { withFileTypes: true }).filter((entry) => entry.isDirectory());
+      const entries = fs.readdirSync(roomsDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) throw new Error('unsafe');
+      }
+      const rooms = entries.filter((entry) => entry.isDirectory());
       if (rooms.length > GRAPH_MAX_ROOMS) {
         checks.push(readinessCheck('room-manifests', 'warn', 'Room manifest check was bounded.', Date.now() - manifestsStart));
       } else {
@@ -218,7 +218,7 @@ export async function gatherDoctor(loaded: LoadedConfig, paths: ZigrixPaths): Pr
   const base = buildBasePayload({ configPath: loaded.configPath, baseDir: loaded.baseDir });
   const ruleFiles = fs.existsSync(paths.rulesDir) ? fs.readdirSync(paths.rulesDir).filter((file) => file.endsWith('.md')).sort() : [];
   const config = loaded.config as ZigrixConfig;
-  const configConsistency = collectConfigConsistency(config, paths);
+  const configConsistency = collectConfigConsistency(config);
   const payload = {
     ...base,
     paths: { ...base.paths, tasksDir: paths.tasksDir, promptsDir: paths.promptsDir, evidenceDir: paths.evidenceDir, runsDir: paths.runsDir, rulesDir: paths.rulesDir },

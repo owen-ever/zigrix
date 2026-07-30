@@ -45,65 +45,28 @@ function repository(): { root: string; repo: string; stableSha: string; callerSh
   return { root, repo, stableSha, callerSha: git(repo, ['rev-parse', 'HEAD']) };
 }
 
-function configuredDefault(repo: string, defaultBaseRef: string): string | undefined {
-  const identity = repositoryDetails(repo).identity;
-  const config = zigrixConfigSchema.parse({
-    ...defaultConfig,
-    repositories: { [identity]: { defaultBaseRef } },
-  });
-  return config.repositories[identity]?.defaultBaseRef;
-}
 
 describe('repository default base ref', () => {
-  it('uses the configured repository default instead of the caller checkout and records the resolved ref and SHA', () => {
-    const { root, repo, stableSha, callerSha } = repository();
-    const defaultBaseRef = configuredDefault(repo, 'stable');
+  it('pins the specified base ref instead of the caller checkout', () => {
+    const { repo, stableSha, callerSha } = repository();
 
     const handoff = createRoomWorktree({
       repoPath: repo,
       taskId: 'TASK-DEFAULT',
       roomId: 'room-default',
-      defaultBaseRef,
-    });
-    const baseDir = path.join(root, 'state');
-    fs.mkdirSync(baseDir);
-    writeRoomManifest(baseDir, {
-      schemaVersion: 1,
-      roomId: 'room-default',
-      taskId: 'TASK-DEFAULT',
-      leaseEpoch: 1,
-      repo: handoff.repo,
-      base: handoff.base,
-      worktree: handoff.worktree,
+      baseRef: 'stable',
     });
 
     expect(git(repo, ['branch', '--show-current'])).toBe('caller');
     expect(callerSha).not.toBe(stableSha);
     expect(handoff.base).toEqual({ ref: 'stable', sha: stableSha });
-    expect(readRoomManifest(baseDir, 'room-default')?.base).toEqual({ ref: 'stable', sha: stableSha });
     expect(git(handoff.worktree.path, ['rev-parse', 'HEAD'])).toBe(stableSha);
   });
 
-  it('prefers an explicit base ref over the repository default', () => {
-    const { repo, stableSha, callerSha } = repository();
-    const defaultBaseRef = configuredDefault(repo, 'stable');
 
-    const handoff = createRoomWorktree({
-      repoPath: repo,
-      taskId: 'TASK-EXPLICIT',
-      roomId: 'room-explicit',
-      baseRef: 'caller',
-      defaultBaseRef,
-    });
-
-    expect(handoff.base).toEqual({ ref: 'caller', sha: callerSha });
-    expect(handoff.base.sha).not.toBe(stableSha);
-  });
-
-  it('rejects a nonexistent configured default before creating a worktree or manifest', () => {
+  it('rejects a nonexistent base ref before creating a worktree', () => {
     const { root, repo } = repository();
     const worktreePath = path.join(root, 'uncreated-worktree');
-    const manifestPath = path.join(root, 'state', 'rooms', 'room-invalid', 'manifest.json');
 
     let thrown: unknown;
     try {
@@ -111,7 +74,7 @@ describe('repository default base ref', () => {
         repoPath: repo,
         taskId: 'TASK-INVALID',
         roomId: 'room-invalid',
-        defaultBaseRef: 'missing-base-ref',
+        baseRef: 'missing-base-ref',
         worktreePath,
       });
     } catch (error) {
@@ -120,8 +83,8 @@ describe('repository default base ref', () => {
 
     expect(thrown).toBeInstanceOf(BaseRefResolutionError);
     expect(thrown).toMatchObject({ code: 'base_ref_unresolvable', ref: 'missing-base-ref' });
+    expect(thrown).toMatchObject({ cause: expect.objectContaining({ message: expect.stringContaining('missing-base-ref') }) });
     expect(fs.existsSync(worktreePath)).toBe(false);
-    expect(fs.existsSync(manifestPath)).toBe(false);
   });
 
   it('strictly validates repository identity and default base refs', () => {

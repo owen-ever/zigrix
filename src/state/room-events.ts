@@ -220,7 +220,7 @@ function validateRoomEvent(value: unknown, roomId: string, expectedSeq: number, 
   };
 }
 
-function readRows(eventsFile: string): Record<string, unknown>[] {
+function readRows(eventsFile: string, maximumBytes = Number.MAX_SAFE_INTEGER): Record<string, unknown>[] {
   let fd: number;
   try {
     fd = fs.openSync(eventsFile, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
@@ -230,8 +230,18 @@ function readRows(eventsFile: string): Record<string, unknown>[] {
     throw error;
   }
   try {
-    if (!fs.fstatSync(fd).isFile()) throw new Error('Unsafe room event file');
-    const text = fs.readFileSync(fd, 'utf8');
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw new Error('Unsafe room event file');
+    if (stat.size > maximumBytes) throw new Error('Room event log exceeds read limit');
+    const bytes = Buffer.alloc(stat.size);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const read = fs.readSync(fd, bytes, offset, bytes.length - offset, offset);
+      if (read === 0) break;
+      offset += read;
+    }
+    if (offset !== stat.size || fs.fstatSync(fd).size !== stat.size) throw new Error('Room event log changed while reading');
+    const text = bytes.toString('utf8');
     if (!text) return [];
     if (!text.endsWith('\n')) throw new Error('Room event log is corrupt: torn_tail');
     return text.slice(0, -1).split('\n').map((line, index) => {
@@ -248,10 +258,10 @@ function readRows(eventsFile: string): Record<string, unknown>[] {
   }
 }
 
-function parseRoomEvents(eventsFile: string, roomId: string): RoomEvent[] {
+function parseRoomEvents(eventsFile: string, roomId: string, maximumBytes = Number.MAX_SAFE_INTEGER): RoomEvent[] {
   const events: RoomEvent[] = [];
   let taskId: string | undefined;
-  for (const row of readRows(eventsFile)) {
+  for (const row of readRows(eventsFile, maximumBytes)) {
     const event = validateRoomEvent(row, roomId, events.length + 1, taskId);
     assertTransition(events, event.phase, event.leaseEpoch, event.payload);
     taskId ??= event.taskId;
@@ -369,12 +379,7 @@ export function ensureRoomCreated(
   }
 }
 
-export function readRoomEvents(baseDir: string, roomId: string): RoomEvent[] {
+export function readRoomEvents(baseDir: string, roomId: string, maximumBytes = Number.MAX_SAFE_INTEGER): RoomEvent[] {
   assertRoomId(roomId);
-  const lock = acquireRoomLock(baseDir, roomId, `room-events-read-${process.pid}-${Date.now()}-${Math.random()}`);
-  try {
-    return parseRoomEvents(roomEventPath(baseDir, roomId, false), roomId);
-  } finally {
-    lock.release();
-  }
+  return parseRoomEvents(roomEventPath(baseDir, roomId, false), roomId, maximumBytes);
 }

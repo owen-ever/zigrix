@@ -131,9 +131,9 @@ describe('dashboard selected-task panel data should not be truncated to overview
     const taskId = 'DEV-OLD-101';
     const roomId = 'room-older-task';
     writeRoomManifest(home.zigrixHome, roomId, taskId);
-    supervisor.client.listRooms.mockResolvedValue([
+    supervisor.client.listRooms.mockResolvedValue({ generatedAt: '2026-01-01T00:00:00.000Z', truncated: false, rows: [
       { roomId, taskId, leaseEpoch: 1, eventCount: 140, steerCount: 0 },
-    ]);
+    ] });
     const events = Array.from({ length: 140 }, (_, index) => ({
       roomId,
       taskId,

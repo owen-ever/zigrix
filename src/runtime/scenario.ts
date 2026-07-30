@@ -121,7 +121,7 @@ async function waitForAdmission(supervisor: ScenarioCServices['supervisor'], id:
   if (scheduler.get(id)?.state !== 'RUNNING') throw new Error(`Scheduled session was not admitted: ${id}`);
 }
 
-async function runRoom(paths: ZigrixPaths, options: ScenarioCOptions, services: ScenarioCServices, roomIndex: number): Promise<ScenarioRoomResult> {
+async function runRoom(paths: ZigrixPaths, options: ScenarioCOptions, services: ScenarioCServices, roomIndex: number, baseRef: string): Promise<ScenarioRoomResult> {
   const provider = providerFor(roomIndex, options);
   const taskId = `scenario-${Date.now()}-${process.pid}-${roomIndex}`;
   const roomId = `room-${safe(taskId)}`;
@@ -135,6 +135,7 @@ async function runRoom(paths: ZigrixPaths, options: ScenarioCOptions, services: 
   const scheduled = new Set<string>();
   let activeScheduleId: string | undefined;
   let roomBlocked = false;
+  let outcome: ScenarioRoomResult | undefined;
   /**
    * Blocks the scheduler slot still held by the failing session, then records the authoritative
    * room-level block. A session whose admission already completed (the orchestrator, once its
@@ -173,11 +174,8 @@ async function runRoom(paths: ZigrixPaths, options: ScenarioCOptions, services: 
     if (scheduled.delete(id) && scheduler.get(id)?.state === 'RUNNING') scheduler.complete(id);
   };
   try {
-    // The identity-keyed lookup belongs to this wiring layer; the worktree primitive takes one resolved ref.
-    const configuredBaseRef = options.repositories?.[repositoryDetails(options.repoPath).identity]?.defaultBaseRef;
     const handoff = createRoomWorktree({
-      repoPath: options.repoPath, taskId, roomId,
-      ...(configuredBaseRef === undefined ? {} : { defaultBaseRef: configuredBaseRef }),
+      repoPath: options.repoPath, taskId, roomId, baseRef,
     });
     const creation = createPipelineTask(paths, {
       title: `${options.title} (${provider})`, description: options.description, taskId,
@@ -268,25 +266,32 @@ async function runRoom(paths: ZigrixPaths, options: ScenarioCOptions, services: 
       },
     });
     sessionCount = adapter.sessionCount;
-    return { roomId, taskId, taskStatus: readTaskMetadata(paths, taskId)?.status ?? 'UNKNOWN', sessionCount, provenance };
+    return outcome = { roomId, taskId, taskStatus: readTaskMetadata(paths, taskId)?.status ?? 'UNKNOWN', sessionCount, provenance };
   } catch (error) {
     if (error instanceof ScenarioProviderFailure) {
       await blockProviderFailure(error.failure);
-      return {
+      return outcome = {
         roomId, taskId, taskStatus: readTaskMetadata(paths, taskId)?.status ?? 'UNKNOWN',
         sessionCount: adapter?.sessionCount ?? sessionCount, provenance,
         error: { code: error.failure.reason, stage: error.failure.stage },
       };
     }
-    return { roomId, taskId, taskStatus: readTaskMetadata(paths, taskId)?.status ?? 'UNKNOWN', sessionCount: adapter?.sessionCount ?? sessionCount, provenance, error: { code: 'runtime_failed', stage: error instanceof Error ? error.message : 'runtime' } };
+    return outcome = { roomId, taskId, taskStatus: readTaskMetadata(paths, taskId)?.status ?? 'UNKNOWN', sessionCount: adapter?.sessionCount ?? sessionCount, provenance, error: { code: 'runtime_failed', stage: error instanceof Error ? error.message : 'runtime' } };
   } finally {
     for (const remove of unregister.values()) remove();
     for (const id of [...scheduled]) complete(id);
-    await adapter?.close();
+    try {
+      await adapter?.close();
+    } catch (error) {
+      const stage = `adapter_close: ${error instanceof Error ? error.message : 'runtime'}`;
+      if (outcome?.error) outcome.error = { ...outcome.error, stage: `${outcome.error.stage}; ${stage}` };
+      else if (outcome) outcome.error = { code: 'runtime_failed', stage };
+    }
   }
 }
 
 export async function runScenarioC(paths: ZigrixPaths, options: ScenarioCOptions, services: ScenarioCServices): Promise<ScenarioCResult> {
-  const rooms = await Promise.all([runRoom(paths, options, services, 0), runRoom(paths, options, services, 1)]);
+  const baseRef = options.repositories?.[repositoryDetails(options.repoPath).identity]?.defaultBaseRef ?? 'HEAD';
+  const rooms = await Promise.all([runRoom(paths, options, services, 0, baseRef), runRoom(paths, options, services, 1, baseRef)]);
   return { ok: rooms.every((room) => room.taskStatus === 'REPORTED' && room.error === undefined), rooms };
 }

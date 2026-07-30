@@ -284,10 +284,10 @@ describe('createZigrixStore: task room signature', () => {
   });
 
   it('builds a deterministic room-ordered signature from IPC room listings only', async () => {
-    supervisorMock.client.listRooms.mockResolvedValue([
+    supervisorMock.client.listRooms.mockResolvedValue({ generatedAt: '2026-01-01T00:00:00.000Z', truncated: false, rows: [
       { roomId: 'room-b', taskId: 'TASK-1', leaseEpoch: 1, eventCount: 3, steerCount: 1 },
       { roomId: 'room-a', taskId: 'TASK-1', leaseEpoch: 2, eventCount: 5, steerCount: 0 },
-    ]);
+    ] });
 
     const { createZigrixStore } = await import('../dashboard/src/lib/zigrix-store.js');
     const store = createZigrixStore({ zigrixHome: tmpZigrixHome });
@@ -299,15 +299,15 @@ describe('createZigrixStore: task room signature', () => {
     expect(second).toBe(first);
     expect(supervisorMock.client.listRooms).toHaveBeenCalledWith({ taskId: 'TASK-1' });
 
-    supervisorMock.client.listRooms.mockResolvedValue([
+    supervisorMock.client.listRooms.mockResolvedValue({ generatedAt: '2026-01-01T00:00:00.000Z', truncated: false, rows: [
       { roomId: 'room-b', taskId: 'TASK-1', leaseEpoch: 1, eventCount: 4, steerCount: 1 },
       { roomId: 'room-a', taskId: 'TASK-1', leaseEpoch: 2, eventCount: 5, steerCount: 0 },
-    ]);
+    ] });
     expect(await store.getTaskRoomSignature('TASK-1')).not.toBe(first);
   });
 
   it('returns a stable empty signature when the task has no rooms', async () => {
-    supervisorMock.client.listRooms.mockResolvedValue([]);
+    supervisorMock.client.listRooms.mockResolvedValue({ generatedAt: '2026-01-01T00:00:00.000Z', truncated: false, rows: [] });
 
     const { createZigrixStore } = await import('../dashboard/src/lib/zigrix-store.js');
     const store = createZigrixStore({ zigrixHome: tmpZigrixHome });

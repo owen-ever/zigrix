@@ -95,7 +95,7 @@ function validateJournal(events: SteerJournalEvent[], roomId: string): void {
   const keys = new Map<string, SteerJournalEvent>();
   const lastSending = new Map<string, SteerJournalEvent>();
   for (const event of events) {
-    if (event.seq <= previous) throw new Error(`Non-monotonic steer journal sequence for ${roomId}`);
+    if (event.seq !== previous + 1) throw new Error(`Non-contiguous steer journal sequence for ${roomId}`);
     previous = event.seq;
     const keyed = keys.get(event.idempotencyKey);
     if (keyed && (keyed.steerId !== event.steerId || keyed.digest !== event.digest)) throw new SteerConflictError(roomId, event.idempotencyKey);
@@ -146,7 +146,12 @@ export function readSteerJournal(baseDir: string, roomId: string, maximumBytes =
       offset += read;
     }
     if (offset !== stat.size || fs.fstatSync(fd).size !== stat.size) throw new Error('Steer journal changed while reading');
-    const events = bytes.toString('utf8').split('\n').filter(Boolean).map((line) => parseEvent(JSON.parse(line), roomId));
+    const text = bytes.toString('utf8');
+    if (!text) return [];
+    if (!text.endsWith('\n')) throw new Error('Steer journal is corrupt: torn_tail');
+    const rows = text.slice(0, -1).split('\n');
+    if (rows.some((line) => line.length === 0)) throw new Error('Steer journal is corrupt: blank_line');
+    const events = rows.map((line) => parseEvent(JSON.parse(line), roomId));
     validateJournal(events, roomId);
     return events;
   } finally {

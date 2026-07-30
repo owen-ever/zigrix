@@ -17,6 +17,13 @@ function publishedPattern(): RegExp {
   const entry = Object.values(schema.properties.repositories.patternProperties)[0]!;
   return new RegExp(entry.properties.defaultBaseRef.pattern, 'u');
 }
+function publishedIdentityPattern(): RegExp {
+  const schema = zigrixConfigJsonSchema as unknown as {
+    properties: { repositories: { patternProperties: Record<string, unknown> } };
+  };
+  return new RegExp(Object.keys(schema.properties.repositories.patternProperties)[0]!, 'u');
+}
+
 
 /** Whether the runtime Zod validator accepts the ref. */
 function runtimeAccepts(ref: string): boolean {
@@ -29,6 +36,8 @@ describe('repository default base ref validator parity', () => {
   const invalid = [
     '@',              // bare at-sign
     '.hidden',        // leading dot
+    'feature/.hidden', // dot-prefixed nested component
+    'feature/.git',    // dot-prefixed nested component
     'release.',       // trailing dot
     '/leading',       // leading slash
     'trailing/',      // trailing slash
@@ -62,5 +71,10 @@ describe('repository default base ref validator parity', () => {
       expect(runtimeAccepts(ref)).toBe(false);
       expect(publishedPattern().test(ref)).toBe(false);
     }
+  });
+  it.each(['A'.repeat(64), `${'a'.repeat(63)}A`])('rejects non-canonical repository identity %s in both schemas', (identity) => {
+    const config = buildDefaultConfig('/tmp/zigrix-ref-parity') as Record<string, unknown>;
+    expect(zigrixConfigSchema.safeParse({ ...config, repositories: { [identity]: { defaultBaseRef: 'main' } } }).success).toBe(false);
+    expect(publishedIdentityPattern().test(identity)).toBe(false);
   });
 });

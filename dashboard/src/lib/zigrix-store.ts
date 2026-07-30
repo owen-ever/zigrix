@@ -958,9 +958,12 @@ export function createZigrixStore(options?: {
   }
 
   async function loadTaskConversation(taskId: string): Promise<ZigrixRoomConversationData> {
-    const roomRows = await supervisorClient.listRooms({ taskId });
+    const roomSummary = await supervisorClient.listRooms({ taskId });
+    if (roomSummary.truncated) {
+      throw createStoreError('supervisor_truncated', 'Native supervisor room.list response was truncated');
+    }
     const rooms = await Promise.all(
-      roomRows
+      roomSummary.rows
         .sort((a, b) => a.roomId.localeCompare(b.roomId))
         .map(({ roomId }) => supervisorClient.projectRoom({ roomId })),
     );
@@ -973,8 +976,11 @@ export function createZigrixStore(options?: {
   }
 
   async function getTaskRoomSignature(taskId: string): Promise<string> {
-    const roomRows = await supervisorClient.listRooms({ taskId });
-    return roomRows
+    const roomSummary = await supervisorClient.listRooms({ taskId });
+    if (roomSummary.truncated) {
+      throw createStoreError('supervisor_truncated', 'Native supervisor room.list response was truncated');
+    }
+    return roomSummary.rows
       .sort((a, b) => a.roomId.localeCompare(b.roomId))
       .map(({ roomId, leaseEpoch, eventCount, steerCount }) =>
         `${roomId}:${leaseEpoch}:${eventCount}:${steerCount}`)

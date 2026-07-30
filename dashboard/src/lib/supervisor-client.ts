@@ -59,6 +59,14 @@ function hasOnlyKeys(value: Record<string, unknown>, allowed: readonly string[])
   return Object.keys(value).every((key) => allowed.includes(key));
 }
 
+function isPositiveSafeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+function isNonNegativeSafeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
 function parseRoomListRow(value: unknown): NativeRoomListRow | null {
   if (!isRecord(value) || !hasOnlyKeys(value, [
     'roomId', 'taskId', 'leaseEpoch', 'eventCount', 'steerCount', 'taskStatus', 'worktree',
@@ -66,9 +74,9 @@ function parseRoomListRow(value: unknown): NativeRoomListRow | null {
   ]) ||
       typeof value.roomId !== 'string' ||
       (value.taskId !== null && typeof value.taskId !== 'string') ||
-      (value.leaseEpoch !== null && (typeof value.leaseEpoch !== 'number' || !Number.isFinite(value.leaseEpoch))) ||
-      typeof value.eventCount !== 'number' || !Number.isFinite(value.eventCount) ||
-      typeof value.steerCount !== 'number' || !Number.isFinite(value.steerCount) ||
+      (value.leaseEpoch !== null && !isPositiveSafeInteger(value.leaseEpoch)) ||
+      !isNonNegativeSafeInteger(value.eventCount) ||
+      !isNonNegativeSafeInteger(value.steerCount) ||
       typeof value.taskStatus !== 'string' ||
       (value.lastPhase !== null && typeof value.lastPhase !== 'string') ||
       (value.lastEventAt !== null && !isTimestamp(value.lastEventAt)) ||
@@ -249,8 +257,8 @@ export const supervisorClient = {
     }
     return { generatedAt: result.generatedAt, rows, truncated: result.truncated };
   },
-  async listRooms(input: { taskId: string }): Promise<NativeRoomListRow[]> {
-    return (await this.listRoomsSummary(input)).rows;
+  async listRooms(input: { taskId: string }): Promise<NativeRoomListResult> {
+    return this.listRoomsSummary(input);
   },
 
   steerRoom(input: NativeRoomSteerRequest): Promise<NativeRoomSteerResult> {

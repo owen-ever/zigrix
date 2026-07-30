@@ -6,6 +6,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { SupervisorClientError, supervisorClient } from '../dashboard/src/lib/supervisor-client.js';
+import { createZigrixStore } from '../dashboard/src/lib/zigrix-store.js';
 
 type Request = { id: string; token: string; method: string; params: Record<string, unknown> };
 
@@ -95,11 +96,25 @@ describe('dashboard supervisor client', () => {
       : { id: request.id, ok: true, result: summary });
     configure(server.socketPath, token);
 
-    await expect(supervisorClient.listRooms({ taskId: 'task-1' })).resolves.toEqual(rooms);
+    await expect(supervisorClient.listRooms({ taskId: 'task-1' })).resolves.toEqual(summary);
     await expect(supervisorClient.listRoomsSummary({ taskId: 'task-1' })).resolves.toEqual(summary);
     expect(server.requests).toHaveLength(4);
     expect(server.requests[0]).toMatchObject({ method: 'hello', token: '' });
     expect(server.requests[1]).toMatchObject({ method: 'room.list', token, params: { taskId: 'task-1' } });
+  });
+  it('fails closed when a truncated room list would omit conversation or signature rooms', async () => {
+    const token = 'e'.repeat(64);
+    const summary = { generatedAt: '2026-07-30T00:00:00.000Z', rows: [validRoomRow()], truncated: true };
+    const server = await startServer((request) => request.method === 'hello'
+      ? { id: request.id, ok: true, result: { nonce: request.params.nonce, proof: proof(token, request.params.nonce) } }
+      : { id: request.id, ok: true, result: summary });
+    configure(server.socketPath, token);
+    const store = createZigrixStore({ zigrixHome: process.cwd() });
+
+    await expect(store.loadTaskConversation('task-1')).rejects.toMatchObject({ code: 'supervisor_truncated' });
+    await expect(store.getTaskRoomSignature('task-1')).rejects.toMatchObject({ code: 'supervisor_truncated' });
+    expect(server.requests).toHaveLength(4);
+    expect(server.requests.filter((request) => request.method === 'room.project')).toHaveLength(0);
   });
 
   it.each([
@@ -117,6 +132,15 @@ describe('dashboard supervisor client', () => {
       blocked: { reason: 'provider_error', stage: 'worker_await', provider: 'codex' },
     }],
     ['has a non-numeric event count', { ...validRoomRow(), eventCount: '2' }],
+    ['has a negative lease epoch', { ...validRoomRow(), leaseEpoch: -1 }],
+    ['has a fractional lease epoch', { ...validRoomRow(), leaseEpoch: 1.5 }],
+    ['has an unsafe lease epoch', { ...validRoomRow(), leaseEpoch: Number.MAX_SAFE_INTEGER + 1 }],
+    ['has a negative event count', { ...validRoomRow(), eventCount: -1 }],
+    ['has a fractional event count', { ...validRoomRow(), eventCount: 1.5 }],
+    ['has an unsafe event count', { ...validRoomRow(), eventCount: Number.MAX_SAFE_INTEGER + 1 }],
+    ['has a negative steer count', { ...validRoomRow(), steerCount: -1 }],
+    ['has a fractional steer count', { ...validRoomRow(), steerCount: 1.5 }],
+    ['has an unsafe steer count', { ...validRoomRow(), steerCount: Number.MAX_SAFE_INTEGER + 1 }],
   ])('rejects a room list row that %s with a protocol error', async (_description, row) => {
     const token = 'd'.repeat(64);
     const summary = { generatedAt: '2026-07-30T00:00:00.000Z', rows: [row], truncated: false };

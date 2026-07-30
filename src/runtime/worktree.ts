@@ -15,8 +15,8 @@ export type WorktreeOrphan = { kind: 'orphan_manifest' | 'orphan_worktree'; path
 export class BaseRefResolutionError extends Error {
   readonly code = 'base_ref_unresolvable';
 
-  constructor(readonly ref: string) {
-    super(`Base ref does not resolve to a commit: ${ref}`);
+  constructor(readonly ref: string, options?: ErrorOptions) {
+    super(`Base ref does not resolve to a commit: ${ref}`, options);
     this.name = 'BaseRefResolutionError';
   }
 }
@@ -24,8 +24,8 @@ export class BaseRefResolutionError extends Error {
 function resolveBaseRef(repoPath: string, ref: string): string {
   try {
     return git(repoPath, ['rev-parse', '--verify', `${ref}^{commit}`]);
-  } catch {
-    throw new BaseRefResolutionError(ref);
+  } catch (error) {
+    throw new BaseRefResolutionError(ref, { cause: error });
   }
 }
 
@@ -112,7 +112,6 @@ export type CreateRoomWorktreeInput = {
   taskId: string;
   roomId: string;
   baseRef?: string;
-  defaultBaseRef?: string;
   worktreePath?: string;
   createdAt?: string;
 };
@@ -121,7 +120,7 @@ export type CreateRoomWorktreeInput = {
 export function createRoomWorktree(input: CreateRoomWorktreeInput): RoomWorktreeHandoff {
   const repo = repositoryDetails(input.repoPath);
   const branch = roomBranch(input.taskId, input.roomId);
-  const baseRef = input.baseRef ?? input.defaultBaseRef ?? 'HEAD';
+  const baseRef = input.baseRef ?? 'HEAD';
   const base: RoomBase = { sha: resolveBaseRef(input.repoPath, baseRef), ref: baseRef };
   const repoRoot = primaryWorktreeRoot(input.repoPath);
   const worktreePath = path.resolve(input.worktreePath ?? defaultWorktreePath(repoRoot, repo, input.taskId, input.roomId));

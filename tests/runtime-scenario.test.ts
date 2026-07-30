@@ -1,7 +1,8 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import process from 'node:process';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -57,6 +58,12 @@ class FakeAdapter {
   async interrupt(session: WorkerSession) { this.delivered.push({ interrupt: session.sessionId }); return { acknowledged: true, consumed: true }; }
   close() {}
 }
+class RejectingCloseAdapter extends FakeAdapter {
+  override async close(): Promise<void> {
+    throw new Error('close failed');
+  }
+}
+
 
 function options(repoPath: string, adapterFactory: ScenarioRoomAdapterFactory) {
   return { title: 'Scenario C', description: 'parallel rooms', workerPrompt: 'complete the unit', repoPath, adapterFactory };
@@ -101,6 +108,42 @@ describe('runtime scenario C', () => {
     const projected = projectRoom(paths.baseDir, failed.roomId)!;
     expect(projected.blocked).toEqual({ stage: 'worker_spawn', reason: 'provider_auth', provider: 'codex' });
     expect(projected.events.every((event) => !('payload' in event))).toBe(true);
+  });
+  it('returns both room outcomes when one adapter close rejects', async () => {
+    const { paths, repo } = setup();
+    const scheduler = new RoomScheduler();
+    const sessions = createRoomSessionRegistry();
+    const result = await runScenarioC(paths, options(repo, ({ provider }) =>
+      provider === 'codex' ? new RejectingCloseAdapter() : new FakeAdapter(),
+    ), { supervisor: { scheduler, sessions, recovery: createSupervisorRecovery(paths) } });
+
+    const failed = result.rooms.find((room) => room.error?.stage.includes('adapter_close: close failed'))!;
+    const succeeded = result.rooms.find((room) => room.error === undefined)!;
+    expect(result.ok).toBe(false);
+    expect(failed.error).toEqual({ code: 'runtime_failed', stage: 'adapter_close: close failed' });
+    expect(succeeded.taskStatus).toBe('REPORTED');
+    expect(scheduler.list().every((session) => session.state === 'COMPLETED')).toBe(true);
+    expect(result.rooms.every((room) => sessions.recipients(room.roomId).length === 0)).toBe(true);
+  });
+  it('renders a corrupt room directory name as one terminal line', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zigrix-scenario-cli-'));
+    cleanups.push(home);
+    const baseDir = path.join(home, '.zigrix');
+    const config = zigrixConfigSchema.parse({ ...structuredClone(defaultConfig), paths: {
+      baseDir, tasksDir: path.join(baseDir, 'tasks'), evidenceDir: path.join(baseDir, 'evidence'), promptsDir: path.join(baseDir, 'prompts'),
+      eventsFile: path.join(baseDir, 'tasks.jsonl'), indexFile: path.join(baseDir, 'index.json'), runsDir: path.join(baseDir, 'runs'), rulesDir: path.join(baseDir, 'rules'),
+    } });
+    fs.mkdirSync(baseDir, { recursive: true });
+    fs.writeFileSync(path.join(baseDir, 'zigrix.config.json'), JSON.stringify(config));
+    fs.mkdirSync(path.join(baseDir, 'rooms', 'room-\n\u001b[2J'), { recursive: true });
+    fs.writeFileSync(path.join(baseDir, 'rooms', 'room-\n\u001b[2J', 'manifest.json'), '{invalid');
+    const result = spawnSync(process.execPath, ['--import', 'tsx', 'src/index.ts', 'runtime', 'rooms'], {
+      cwd: process.cwd(), encoding: 'utf8', env: { ...process.env, HOME: home, ZIGRIX_HOME: home },
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toBe('room-[2J\t-\tUNKNOWN\tlease=null\tsessions=0\t-\n');
+    expect(result.stdout).not.toContain('\u001b');
   });
   it.each([
     ['spawn', 'provider_auth'],

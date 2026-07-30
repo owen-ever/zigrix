@@ -12,7 +12,6 @@ const gitRefSchema = z
   .superRefine((value, ctx) => {
     if (
       value === '@' ||
-      value.startsWith('.') ||
       value.endsWith('.') ||
       value.startsWith('/') ||
       value.endsWith('/') ||
@@ -24,7 +23,7 @@ const gitRefSchema = z
         const code = character.codePointAt(0) ?? 0;
         return code <= 0x1f || code === 0x7f;
       }) ||
-      value.split('/').some((component) => component.endsWith('.lock'))
+      value.split('/').some((component) => component.startsWith('.') || component.endsWith('.lock'))
     ) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'must be a valid Git ref' });
     }
@@ -206,7 +205,7 @@ export const zigrixConfigSchema = z.object({
       }
     }),
   repositories: z.record(
-    z.string().regex(/^[a-f0-9]{64}$/i, 'repository identity must be a SHA-256 hex digest'),
+    z.string().regex(/^[a-f0-9]{64}$/, 'repository identity must be a SHA-256 hex digest'),
     z.object({
       defaultBaseRef: gitRefSchema.optional(),
     }).strict(),
@@ -305,17 +304,17 @@ export const zigrixConfigJsonSchema = {
     repositories: {
       type: 'object',
       patternProperties: {
-        '^[a-fA-F0-9]{64}$': {
+        '^[a-f0-9]{64}$': {
           type: 'object',
           properties: {
             defaultBaseRef: {
               type: 'string',
               minLength: 1,
               maxLength: 255,
-              // Mirrors gitRefSchema exactly: not "@", no leading/trailing "." or "/",
-              // no ".." "@{" or "//", no ".lock" component, no control characters,
-              // and none of space ~ ^ : ? * [ or backslash.
-              pattern: '^(?!@$)(?![./])(?!.*//)(?!.*\\.\\.)(?!.*@\\{)(?!.*\\.lock(?:/|$))(?!.*[ ~^:?*\\[\\\\])[^\\u0000-\\u001f\\u007f]*[^./\\u0000-\\u001f\\u007f]$',
+              // Mirrors gitRefSchema exactly: not "@", no leading/trailing "/" or trailing ".",
+              // no dot-prefixed or ".lock" component, no ".." "@{" or "//", no control
+              // characters, and none of space ~ ^ : ? * [ or backslash.
+              pattern: '^(?!@$)(?!/)(?!.*\\/$)(?!.*\\.$)(?!(?:.*\\/)?\\.)(?!.*//)(?!.*\\.\\.)(?!.*@\\{)(?!.*\\.lock(?:/|$))(?!.*[ ~^:?*\\[\\\\])[^\\u0000-\\u001f\\u007f]*[^./\\u0000-\\u001f\\u007f]$',
             },
           },
           additionalProperties: false,
