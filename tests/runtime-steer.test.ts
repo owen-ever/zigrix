@@ -1,0 +1,81 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { assumeSteerDelivered, consumeSteer, dispatchSteer, resendSteer, StaleSteerLeaseError, StaleSteerTransitionError, SteerDeliveryHaltedError } from '../src/runtime/steer/dispatcher.js';
+import { appendSteerJournal, digestSteerIntent, readSteerJournal, steerIdFor, steerJournalPath } from '../src/runtime/steer/journal.js';
+import { projectSteerJournal, reconstructSteerProjection } from '../src/runtime/steer/projection.js';
+import { reconcileSteerJournal } from '../src/runtime/steer/reconcile.js';
+import { writeRoomManifest } from '../src/runtime/rooms/manifest.js';
+
+const cleanups: string[] = [];
+afterEach(() => { for (const target of cleanups.splice(0)) fs.rmSync(target, { recursive: true, force: true }); });
+function setup() { const baseDir = fs.mkdtempSync('/tmp/zigrix-steer-'); cleanups.push(baseDir); writeRoomManifest(baseDir, { schemaVersion: 1, roomId: 'room-a', taskId: 'TASK-20260730-001', leaseEpoch: 1 }); return baseDir; }
+function request(baseDir: string, provider: Parameters<typeof dispatchSteer>[0]['provider'], changes = {}) { return { baseDir, roomId: 'room-a', leaseEpoch: 1, idempotencyKey: 'key-a', recipient: 'codex:primary', actor: 'tester', payload: { text: 'hello' }, provider, ...changes }; }
+function intent(roomId: string, key: string, recipient = 'codex:primary') { const kind = 'input' as const; const payload = {}; return { roomId, steerId: steerIdFor(roomId, key), leaseEpoch: 1, recipient, actor: 'tester', phase: 'intent_durable' as const, at: new Date().toISOString(), idempotencyKey: key, digest: digestSteerIntent({ recipient, kind, payload, turnId: undefined }), kind, payload }; }
+function bumpLease(baseDir: string, leaseEpoch: number) { writeRoomManifest(baseDir, { schemaVersion: 1, roomId: 'room-a', taskId: 'TASK-20260730-001', leaseEpoch }); }
+function recoverSending(baseDir: string, key: string) { const initial = intent('room-a', key); appendSteerJournal(baseDir, initial); appendSteerJournal(baseDir, { ...initial, phase: 'sending', at: new Date().toISOString(), attempt: 1, attemptId: `${key}-attempt-1`, startedAt: new Date().toISOString() }); return reconcileSteerJournal(baseDir, 'room-a')[0]!; }
+
+describe('runtime steer journal', () => {
+  it('persists durable parent shape, identity, recipient and actor', async () => { const baseDir = setup(); const event = await dispatchSteer(request(baseDir, async () => ({ acknowledged: true }))); const journal = steerJournalPath(baseDir, 'room-a'); expect(fs.statSync(path.dirname(journal)).isDirectory()).toBe(true); expect(fs.statSync(path.dirname(path.dirname(journal))).isDirectory()).toBe(true); expect(readSteerJournal(baseDir, 'room-a').every((row) => row.actor === 'tester' && row.recipient === 'codex:primary' && row.leaseEpoch === 1)).toBe(true); expect(event.phase).toBe('acknowledged'); });
+  it('injects duplicates zero times and rejects digest-divergent keys', async () => { const baseDir = setup(); let writes = 0; const provider = async () => { writes++; return { acknowledged: true } as const; }; await dispatchSteer(request(baseDir, provider)); await dispatchSteer(request(baseDir, provider)); expect(writes).toBe(1); await expect(dispatchSteer(request(baseDir, provider, { payload: { text: 'different' } }))).rejects.toMatchObject({ statusCode: 409 }); });
+  it('fails closed for forged first acknowledged event', () => { const baseDir = setup(); const row = { ...intent('room-a', 'forged'), phase: 'acknowledged', ackSource: 'provider_ack', seq: 1, schemaVersion: 1 }; const journal = steerJournalPath(baseDir, 'room-a'); fs.mkdirSync(path.dirname(journal), { recursive: true }); fs.writeFileSync(journal, `${JSON.stringify(row)}\n`); expect(() => readSteerJournal(baseDir, 'room-a')).toThrow(/intent_durable/); });
+  it('rejects a forged operator_assumed acknowledgement on an in-flight send', () => {
+    const baseDir = setup();
+    const initial = intent('room-a', 'forged-assume');
+    appendSteerJournal(baseDir, initial);
+    appendSteerJournal(baseDir, { ...initial, phase: 'sending', at: new Date().toISOString(), attempt: 1, attemptId: 'attempt-a', startedAt: new Date().toISOString() });
+    const journal = steerJournalPath(baseDir, 'room-a');
+    const forged = { ...initial, phase: 'acknowledged', ackSource: 'operator_assumed', seq: 3, schemaVersion: 1 };
+    fs.appendFileSync(journal, `${JSON.stringify(forged)}\n`);
+    expect(() => readSteerJournal(baseDir, 'room-a')).toThrow(/Invalid steer transition sending -> acknowledged/);
+  });
+  it('recovers intent-without-sending once', async () => { const baseDir = setup(); appendSteerJournal(baseDir, intent('room-a', 'recovery')); let writes = 0; const input = request(baseDir, async () => { writes++; return { acknowledged: true } as const; }, { idempotencyKey: 'recovery', payload: {} }); await dispatchSteer(input); await dispatchSteer(input); expect(writes).toBe(1); expect(readSteerJournal(baseDir, 'room-a').filter((row) => row.idempotencyKey === 'recovery').map((row) => row.phase)).toEqual(['intent_durable', 'sending', 'acknowledged']); });
+  it('does not let late provider completion overwrite an operator disposition', async () => { const baseDir = setup(); let settle!: (value: { acknowledged: true }) => void; const provider = () => new Promise<{ acknowledged: true }>((resolve) => { settle = resolve; }); const pending = dispatchSteer(request(baseDir, provider)); const steerId = steerIdFor('room-a', 'key-a'); // retain provider promise until the durable sending record exists
+    while (!readSteerJournal(baseDir, 'room-a').some((row) => row.phase === 'sending')) await new Promise((resolve) => setTimeout(resolve, 1));
+    // Reconciliation is the crash/operator path that turns an in-flight send into delivery_unknown.
+    reconcileSteerJournal(baseDir, 'room-a'); const assumed = assumeSteerDelivered({ baseDir, roomId: 'room-a', steerId, leaseEpoch: 1, actor: 'operator' }); settle({ acknowledged: true }); await expect(pending).rejects.toBeInstanceOf(StaleSteerTransitionError); expect(readSteerJournal(baseDir, 'room-a').at(-1)).toMatchObject({ phase: 'acknowledged', ackSource: 'operator_assumed', actor: 'operator' }); expect(assumed.phase).toBe('acknowledged'); });
+  it('checks stale leases on every mutation', async () => { const baseDir = setup(); await expect(dispatchSteer(request(baseDir, async () => ({ acknowledged: true }), { leaseEpoch: 2 }))).rejects.toBeInstanceOf(StaleSteerLeaseError); const unknown = await dispatchSteer(request(baseDir, async () => { throw new Error('lost'); })); await expect(resendSteer({ baseDir, roomId: 'room-a', steerId: unknown.steerId, leaseEpoch: 2, actor: 'tester', provider: async () => ({ acknowledged: true }) })).rejects.toBeInstanceOf(StaleSteerLeaseError); });
+  it('halts only the matching recipient and derives resend transport from durable intent', async () => { const baseDir = setup(); const unknown = await dispatchSteer(request(baseDir, async () => { throw new Error('lost'); })); await expect(dispatchSteer(request(baseDir, async () => ({ acknowledged: true }), { idempotencyKey: 'same', recipient: 'codex:primary' }))).rejects.toBeInstanceOf(SteerDeliveryHaltedError); let transport = ''; const resent = await resendSteer({ baseDir, roomId: 'room-a', steerId: unknown.steerId, leaseEpoch: 1, actor: 'tester', provider: async (row) => { transport = row.transport; return { acknowledged: true }; } }); expect(transport).toBe('codex'); expect(resent.phase).toBe('acknowledged'); const other = await dispatchSteer(request(baseDir, async () => ({ acknowledged: true }), { idempotencyKey: 'other', recipient: 'codex:secondary' })); expect(other.phase).toBe('acknowledged'); expect(consumeSteer({ baseDir, roomId: 'room-a', steerId: resent.steerId, leaseEpoch: 1, actor: 'consumer' }).actor).toBe('consumer'); });
+  it('advances recovered steers to the adopted lease epoch', async () => {
+    const resendBaseDir = setup();
+    const unknown = recoverSending(resendBaseDir, 'resend-after-adoption');
+    expect(unknown).toMatchObject({ phase: 'delivery_unknown', leaseEpoch: 1 });
+    bumpLease(resendBaseDir, 2);
+    let resendWrites = 0;
+    const resent = await resendSteer({ baseDir: resendBaseDir, roomId: 'room-a', steerId: unknown.steerId, leaseEpoch: 2, actor: 'operator', provider: async () => { resendWrites++; return { acknowledged: true }; } });
+    expect(resendWrites).toBe(1);
+    expect(resent).toMatchObject({ phase: 'acknowledged', leaseEpoch: 2 });
+    expect(readSteerJournal(resendBaseDir, 'room-a').slice(-2).map((event) => [event.phase, event.leaseEpoch])).toEqual([['sending', 2], ['acknowledged', 2]]);
+
+    const dispositionBaseDir = setup();
+    const dispositionUnknown = recoverSending(dispositionBaseDir, 'assume-after-adoption');
+    bumpLease(dispositionBaseDir, 2);
+    const assumed = assumeSteerDelivered({ baseDir: dispositionBaseDir, roomId: 'room-a', steerId: dispositionUnknown.steerId, leaseEpoch: 2, actor: 'operator' });
+    const consumed = consumeSteer({ baseDir: dispositionBaseDir, roomId: 'room-a', steerId: dispositionUnknown.steerId, leaseEpoch: 2, actor: 'consumer' });
+    expect(assumed).toMatchObject({ phase: 'acknowledged', ackSource: 'operator_assumed', leaseEpoch: 2 });
+    expect(consumed).toMatchObject({ phase: 'consumed', leaseEpoch: 2 });
+
+    const recoveryBaseDir = setup();
+    appendSteerJournal(recoveryBaseDir, intent('room-a', 'intent-only-after-adoption'));
+    bumpLease(recoveryBaseDir, 2);
+    let recoveryWrites = 0;
+    const recoveryInput = request(recoveryBaseDir, async () => { recoveryWrites++; return { acknowledged: true } as const; }, { idempotencyKey: 'intent-only-after-adoption', payload: {}, leaseEpoch: 2 });
+    await dispatchSteer(recoveryInput);
+    await dispatchSteer(recoveryInput);
+    expect(recoveryWrites).toBe(1);
+    expect(readSteerJournal(recoveryBaseDir, 'room-a').map((event) => [event.phase, event.leaseEpoch])).toEqual([['intent_durable', 1], ['sending', 2], ['acknowledged', 2]]);
+
+    expect(() => appendSteerJournal(recoveryBaseDir, { ...intent('room-a', 'stale-after-adoption'), leaseEpoch: 1 })).toThrow(/Stale steer journal lease/);
+  });
+  it('rejects a lease epoch decrease within a steer', () => {
+    const baseDir = setup();
+    const initial = intent('room-a', 'decreasing-epoch');
+    appendSteerJournal(baseDir, initial);
+    bumpLease(baseDir, 2);
+    appendSteerJournal(baseDir, { ...initial, leaseEpoch: 2, phase: 'sending', at: new Date().toISOString(), attempt: 1, attemptId: 'decreasing-epoch-attempt', startedAt: new Date().toISOString() });
+    const journal = steerJournalPath(baseDir, 'room-a');
+    fs.appendFileSync(journal, `${JSON.stringify({ ...initial, schemaVersion: 1, seq: 3, leaseEpoch: 1, phase: 'delivery_unknown', at: new Date().toISOString(), reason: 'forged' })}\n`);
+    expect(() => readSteerJournal(baseDir, 'room-a')).toThrow(/Non-monotonic steer lease epoch/);
+  });
+  it('projects recipient and never promotes sending', () => { const baseDir = setup(); const initial = intent('room-a', 'projection'); appendSteerJournal(baseDir, initial); appendSteerJournal(baseDir, { ...initial, actor: 'tester', phase: 'sending', at: new Date().toISOString(), attempt: 1, attemptId: 'attempt-a', startedAt: new Date().toISOString() }); const events = readSteerJournal(baseDir, 'room-a'); expect(projectSteerJournal(events)).toEqual(reconstructSteerProjection(events)); expect(projectSteerJournal(events)[0]).toMatchObject({ status: 'queued', in_flight: true, recipient: 'codex:primary' }); });
+});

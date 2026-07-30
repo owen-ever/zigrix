@@ -24,7 +24,7 @@ function deterministicCommandId(
   });
 }
 
-export function runPipeline(paths: ZigrixPaths, params: {
+export type PipelineCreateParams = {
   title: string;
   description: string;
   scale?: string;
@@ -35,22 +35,20 @@ export function runPipeline(paths: ZigrixPaths, params: {
   qaAgentId?: string;
   requireSecurity?: boolean;
   securityAgentIds?: string[];
-  autoReport?: boolean;
-  recordFeedback?: boolean;
   eligibleOrchestratorAgentIds?: string[];
   taskId?: string;
-  orchestratorAgentId?: string;
-  orchestratorSessionKey?: string;
-  orchestratorSessionId?: string;
-}): Record<string, unknown> {
+  projectDir?: string;
+  orchestratorAgentId: string;
+};
 
-  if (!params.orchestratorAgentId?.trim() ||
-      !params.orchestratorSessionKey?.trim() ||
-      !params.orchestratorSessionId?.trim()) {
-    throw new Error(
-      'pipeline_binding_required: orchestratorAgentId, orchestratorSessionKey, and orchestratorSessionId are required',
-    );
-  }
+export type PipelineRunParams = PipelineCreateParams & {
+  autoReport?: boolean;
+  recordFeedback?: boolean;
+  orchestratorSessionKey: string;
+  orchestratorSessionId: string;
+};
+
+export function createPipelineTask(paths: ZigrixPaths, params: PipelineCreateParams) {
   if ((params.evidenceSummaries?.length ?? 0) > 0 ||
       (params.verificationMappings?.length ?? 0) > 0) {
     throw new Error(
@@ -102,13 +100,13 @@ export function runPipeline(paths: ZigrixPaths, params: {
   }
 
   ensureBaseState(paths);
-
   const taskId = params.taskId ?? nextTaskId(paths);
   const orchestratorAgentId = params.orchestratorAgentId.trim();
+  if (!orchestratorAgentId) throw new Error('pipeline_binding_required: orchestratorAgentId is required');
   const configuredEligibility = params.eligibleOrchestratorAgentIds;
   if (configuredEligibility && !configuredEligibility.includes(orchestratorAgentId)) {
     return {
-      ok: false,
+      ok: false as const,
       taskId,
       operation: 'BIND_ORCHESTRATOR',
       outcome: 'rejected',
@@ -130,6 +128,7 @@ export function runPipeline(paths: ZigrixPaths, params: {
     title: params.title,
     description: params.description,
     scale: params.scale ?? 'normal',
+    ...(params.projectDir ? { projectDir: params.projectDir } : {}),
     requiredAgents,
     reviewPolicy: {
       qa: { required: requireQa, agentId: qaAgentId },
@@ -143,7 +142,7 @@ export function runPipeline(paths: ZigrixPaths, params: {
   });
   if (!created.ok) {
     return {
-      ok: false,
+      ok: false as const,
       taskId,
       operation: 'CREATE_TASK',
       outcome: created.outcome,
@@ -161,6 +160,35 @@ export function runPipeline(paths: ZigrixPaths, params: {
       } : {}),
     };
   }
+  return {
+    ok: true as const,
+    taskId,
+    orchestratorAgentId,
+    requiredAgents,
+    createPayload,
+    createCommandId,
+    created,
+  };
+}
+
+export function runPipeline(paths: ZigrixPaths, params: PipelineRunParams): Record<string, unknown> {
+
+  if (!params.orchestratorAgentId?.trim() ||
+      !params.orchestratorSessionKey?.trim() ||
+      !params.orchestratorSessionId?.trim()) {
+    throw new Error(
+      'pipeline_binding_required: orchestratorAgentId, orchestratorSessionKey, and orchestratorSessionId are required',
+    );
+  }
+  const creation = createPipelineTask(paths, params);
+  if (!creation.ok) return creation;
+  const {
+    taskId,
+    orchestratorAgentId,
+    requiredAgents,
+    createCommandId,
+    created,
+  } = creation;
 
   const eligibleOrchestratorAgentIds = [...new Set(
     params.eligibleOrchestratorAgentIds ?? [orchestratorAgentId],
@@ -171,45 +199,80 @@ export function runPipeline(paths: ZigrixPaths, params: {
     sessionId: params.orchestratorSessionId.trim(),
     eligibleAgentIds: eligibleOrchestratorAgentIds,
   };
-  const bindExpectedRevision = created.snapshot.revision;
-  const bindCommandId = deterministicCommandId(
-    'BIND_ORCHESTRATOR',
-    taskId,
-    bindExpectedRevision,
-    bindPayload,
-  );
-  const bound = bindInitialOrchestrator(paths, taskId, {
-    operation: 'BIND_ORCHESTRATOR',
-    commandId: bindCommandId,
-    expectedRevision: bindExpectedRevision,
-    ...bindPayload,
-  });
-  if (!bound.ok) {
-    return {
-      ok: false,
-      taskId,
-      operation: 'BIND_ORCHESTRATOR',
-      outcome: bound.outcome,
-      error: bound.error,
-      snapshotUnchanged: false,
-      failedStepSnapshotUnchanged: bound.snapshotUnchanged,
-      partialCommit: true,
-      committedReceipt: created.receipt,
-      ...(bound.receipt ? { failedStepReceipt: bound.receipt } : {}),
-      ...(bound.pending ? { pending: bound.pending } : {}),
-      recoveryAction: {
-        operation: bound.pending ? 'RECOVER_COMMIT' : 'BIND_ORCHESTRATOR',
-        expectedRevision: created.snapshot.revision,
-        agentId: orchestratorAgentId,
-      },
-      steps: [{
-        step: 'task_create',
-        commandId: createCommandId,
-        revision: created.snapshot.revision,
-        outcome: created.outcome,
-        receipt: created.receipt,
-      }],
+  let bindCommandId = deterministicCommandId('BIND_ORCHESTRATOR', taskId, 0, bindPayload);
+  let bound;
+  const persistedBinding = created.snapshot.orchestrator;
+  if (persistedBinding) {
+    if (persistedBinding.agentId !== bindPayload.agentId ||
+        persistedBinding.sessionKey !== bindPayload.sessionKey ||
+        persistedBinding.sessionId !== bindPayload.sessionId) {
+      return {
+        ok: false,
+        taskId,
+        operation: 'BIND_ORCHESTRATOR',
+        outcome: 'rejected',
+        error: { code: 'orchestrator_binding_mismatch', message: 'Persisted orchestrator binding differs from pipeline input' },
+        snapshotUnchanged: true,
+        failedStepSnapshotUnchanged: true,
+        partialCommit: true,
+        committedReceipt: created.receipt,
+      };
+    }
+    bound = {
+      ok: true as const,
+      outcome: 'idempotent' as const,
+      snapshot: created.snapshot,
+      receipt: created.snapshot.lastReceipt,
     };
+  } else {
+    if (created.snapshot.status !== 'OPEN') {
+      return {
+        ok: false,
+        taskId,
+        operation: 'BIND_ORCHESTRATOR',
+        outcome: 'rejected',
+        error: { code: 'task_not_executable', message: `Task is ${created.snapshot.status} without an orchestrator binding` },
+        snapshotUnchanged: true,
+        failedStepSnapshotUnchanged: true,
+        partialCommit: true,
+        committedReceipt: created.receipt,
+      };
+    }
+    const bindExpectedRevision = created.snapshot.revision;
+    bindCommandId = deterministicCommandId('BIND_ORCHESTRATOR', taskId, bindExpectedRevision, bindPayload);
+    bound = bindInitialOrchestrator(paths, taskId, {
+      operation: 'BIND_ORCHESTRATOR',
+      commandId: bindCommandId,
+      expectedRevision: bindExpectedRevision,
+      ...bindPayload,
+    });
+    if (!bound.ok) {
+      return {
+        ok: false,
+        taskId,
+        operation: 'BIND_ORCHESTRATOR',
+        outcome: bound.outcome,
+        error: bound.error,
+        snapshotUnchanged: false,
+        failedStepSnapshotUnchanged: bound.snapshotUnchanged,
+        partialCommit: true,
+        committedReceipt: created.receipt,
+        ...(bound.receipt ? { failedStepReceipt: bound.receipt } : {}),
+        ...(bound.pending ? { pending: bound.pending } : {}),
+        recoveryAction: {
+          operation: bound.pending ? 'RECOVER_COMMIT' : 'BIND_ORCHESTRATOR',
+          expectedRevision: created.snapshot.revision,
+          agentId: orchestratorAgentId,
+        },
+        steps: [{
+          step: 'task_create',
+          commandId: createCommandId,
+          revision: created.snapshot.revision,
+          outcome: created.outcome,
+          receipt: created.receipt,
+        }],
+      };
+    }
   }
 
   const binding = bound.snapshot.orchestrator;
@@ -220,19 +283,36 @@ export function runPipeline(paths: ZigrixPaths, params: {
     sessionId: binding.sessionId,
     bindingEpoch: binding.bindingEpoch,
   });
-  const startExpectedRevision = bound.snapshot.revision;
   const startPayload = { operation: 'START' as const };
-  const startCommandId = deterministicCommandId(
-    'START',
-    taskId,
-    startExpectedRevision,
-    startPayload,
-  );
-  const started = executeTaskCommand(paths, taskId, {
-    ...startPayload,
-    commandId: startCommandId,
-    expectedRevision: startExpectedRevision,
-  }, principal);
+  const startExpectedRevision = bound.snapshot.status === 'IN_PROGRESS' ? 1 : bound.snapshot.revision;
+  const startCommandId = deterministicCommandId('START', taskId, startExpectedRevision, startPayload);
+  let started;
+  if (bound.snapshot.status === 'IN_PROGRESS') {
+    started = {
+      ok: true as const,
+      outcome: 'idempotent' as const,
+      snapshot: bound.snapshot,
+      receipt: bound.snapshot.lastReceipt,
+    };
+  } else if (bound.snapshot.status === 'OPEN') {
+    started = executeTaskCommand(paths, taskId, {
+      ...startPayload,
+      commandId: startCommandId,
+      expectedRevision: startExpectedRevision,
+    }, principal);
+  } else {
+    return {
+      ok: false,
+      taskId,
+      operation: 'START',
+      outcome: 'rejected',
+      error: { code: 'task_not_executable', message: `Task is ${bound.snapshot.status}` },
+      snapshotUnchanged: true,
+      failedStepSnapshotUnchanged: true,
+      partialCommit: true,
+      committedReceipt: bound.receipt,
+    };
+  }
   if (!started.ok) {
     return {
       ok: false,
@@ -269,7 +349,6 @@ export function runPipeline(paths: ZigrixPaths, params: {
       ],
     };
   }
-
   return {
     ok: true,
     taskId,

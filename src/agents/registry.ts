@@ -56,7 +56,7 @@ export function listAgents(config: ZigrixConfig): Array<{
 export function addAgent(config: ZigrixConfig, params: {
   id: string;
   role: string;
-  runtime: string;
+  runtime: 'codex' | 'claude';
   label?: string;
   enabled?: boolean;
   include?: boolean;
