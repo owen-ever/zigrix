@@ -1,68 +1,59 @@
 # Quickstart
 
 ## Goal
-Get from a fresh checkout to a Zigrix environment that OpenClaw agents can use.
 
-## Canonical target flow
-```text
-install
-  -> zigrix onboard
-  -> done
-```
-
-After onboarding, day-to-day Zigrix usage belongs to OpenClaw agents.
+Set up a standalone Zigrix environment, register native provider agents, and dispatch tracked work across projects.
 
 ## Prerequisites
+
 - Node.js 22+
 - npm 10+
 - macOS or Linux
+- Codex CLI app-server and/or Claude CLI
 
-## 1) Install from source
+## 1) Install
+
+From a source checkout:
+
 ```bash
 ./install.sh
 ```
 
+Or install the package globally:
+
+```bash
+npm install -g zigrix
+```
+
 ## 2) Onboard
+
 ```bash
 zigrix onboard --yes
 ```
 
-This:
-- Creates `paths.baseDir` from `zigrix.config.json` with default directories
-- Detects OpenClaw and imports agents from `openclaw.json`
-- Seeds bundled rule templates from `rules/defaults/` into `paths.rulesDir`
-- Ensures `zigrix` is reachable from PATH (creates symlink if needed)
-- Registers bundled OpenClaw skills into `~/.openclaw/skills/` (including `oz` and the `zigrix-*` packs)
+Onboarding creates native config and state, seeds bundled rules, and ensures `zigrix` is reachable on PATH.
 
-## 3) Check environment
+## 3) Register agents
+
+Agents are managed through `zigrix agent`. Choose `codex` for Codex app-server sessions and `claude` for local Claude sessions.
+
+```bash
+zigrix agent add --id orchestrator --role orchestrator --runtime codex --include
+zigrix agent add --id backend --role backend --runtime claude --include
+zigrix agent list
+```
+
+## 4) Check the environment
+
 ```bash
 zigrix doctor
+zigrix dashboard --port 3838
 ```
 
-If OpenClaw is present, onboarding should leave these chat-side entrypoints available:
-- `/oz fix the onboarding bug`
-- `이거 맡겨`
-- `delegate this through Zigrix`
+The dashboard presents native task, room, event, and steer-journal state.
 
-## 3.5) Reconfigure (optional)
-```bash
-# Re-import agents, re-register skills, etc.
-zigrix configure --yes
+## 5) Dispatch a task
 
-# Or target specific sections
-zigrix configure --section agents
-zigrix configure --section skills
-zigrix configure --section workspace --projects-base-dir ~/my-projects
-```
-
-## 3.6) Dashboard check (optional)
-```bash
-zigrix dashboard             # default port: 3838
-# zigrix dashboard --port 3939
-# stop with Ctrl+C
-```
-
-## 4) Dispatch a task (agent usage)
 ```bash
 zigrix task dispatch \
   --title "First task" \
@@ -71,49 +62,44 @@ zigrix task dispatch \
   --json
 ```
 
-This returns an `orchestratorPrompt` for spawning the orchestrator agent.
+The task enters durable state and can be executed through the configured native runtime.
 
-## 5) Low-level task flow (agent usage)
+## 6) Inspect native room activity
+
+The runtime commands provide a narrow native gateway path for a one-room Codex exercise and room event inspection:
+
 ```bash
-# Dispatch a task (role-based selection)
-zigrix task dispatch \
-  --title "Manual task" \
-  --description "Test direct flow" \
-  --scale normal \
+zigrix runtime codex-demo \
+  --title "Native runtime check" \
+  --description "Exercise one room" \
+  --prompt "Confirm the room lifecycle" \
   --json
 
-# Collect evidence (example: QA agent)
-zigrix evidence collect \
-  --task-id DEV-YYYYMMDD-001 \
-  --agent-id <qaAgentId> \
-  --summary "Smoke passed"
-
-# Merge and report
-zigrix evidence merge \
-  --task-id DEV-YYYYMMDD-001 \
-  --require-qa
-
-zigrix report render \
-  --task-id DEV-YYYYMMDD-001
+zigrix runtime room-tail --room-id <roomId>
 ```
 
-## 6) Finalize a task (agent usage)
+## 7) Finalize a task
+
 ```bash
 zigrix task finalize DEV-YYYYMMDD-001 --auto-report --json
 ```
 
 ## Recovery
+
 Reset one template:
+
 ```bash
 zigrix template reset workerPrompt --yes
 ```
 
 Reset all runtime state:
+
 ```bash
 zigrix reset state --yes
 ```
 
 ## Next reads
-- `docs/product-decisions.md`
-- `docs/cli-spec.md`
-- `docs/onboarding-ownership-model.md`
+
+- [Concepts](concepts.md)
+- [Support matrix](support-matrix.md)
+- [CLI spec](cli-spec.md)

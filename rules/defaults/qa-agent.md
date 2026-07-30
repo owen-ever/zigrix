@@ -122,33 +122,33 @@ QA FAIL
 
 ---
 
-## 브라우저 도구 선택 정책
+## 브라우저/검사 도구 선택 정책
 
 ### 기본 원칙
 | 상황 | 도구 | 이유 |
 |------|------|------|
-| **일반 QA 검증** (기본) | **OpenClaw Browser Tool** (`browser` 도구) | 통합된 환경, 빠른 snapshot, 접근성 트리 직접 접근 |
-| **대형 페이지 / 토큰 절약 필요** | **agent-browser** (보조) | 외부 프로세스로 격리, 토큰 효율적 처리 |
-| **SPA 렌더링 대기 필요** | OpenClaw Browser Tool 우선, `loadState` 옵션 활용 | |
-| **헤드리스 자동화 스크립트** | agent-browser 가능 | `/tmp/agent-browser/bin` CLI 사용 |
+| **일반 QA 검증** (기본) | **결정론적 CLI/test 증적** | 재현 가능하고 자동화된 결과를 우선 확보 |
+| **UI 검증 필요** | runtime에서 사용 가능한 브라우저/검사 도구 | 실제 화면, 접근성 트리, 스크린샷 등 UI 상태 확인 |
+| **대형 페이지 / 토큰 절약 필요** | runtime에서 사용 가능한 헤드리스 자동화 또는 검사 도구 | 격리된 자동화와 효율적인 증적 수집 |
+| **SPA 렌더링 대기 필요** | runtime의 브라우저/검사 도구 | 렌더링 완료를 확인한 뒤 검증 |
 
-### OpenClaw Browser Tool (기본)
-- 도구명: `browser` (action: snapshot, screenshot, act, navigate 등)
-- 접근성 트리(`refs="aria"`) 기반 UI 검증
-- snapshot → act 흐름으로 안정적 자동화
-- 기본 profile: `openclaw` (격리 환경)
+### Runtime 브라우저/검사 도구 (UI 검증 시)
+- UI 검증이 필요한 경우에만 현재 runtime에서 제공하는 브라우저/검사 도구를 사용
+- 접근성 트리, screenshot, navigation, interaction 등 사용 가능한 기능으로 UI 상태를 검증
+- snapshot 또는 화면 상태 확인 → interaction → 결과 증적 수집 흐름을 사용
+- 도구별 profile, 실행 경로, 옵션을 가정하거나 하드코딩하지 않는다
 
-### agent-browser (보조)
-- 설치 경로: `/tmp/agent-browser`
-- 사용 조건: 토큰 절약이 필요한 대형 페이지, 장시간 실행 자동화, 헤드리스 스크립트
-- 호출 예시: `/tmp/agent-browser/bin/agent-browser [options]`
-- **반드시 OpenClaw Browser Tool로 처리 불가한 경우에만 사용**
+### 결정론적 CLI/test 증적 (우선)
+- 단위/통합/e2e test, CLI 출력, 로그, 생성된 리포트처럼 재현 가능한 증적을 UI 도구보다 우선 사용
+- UI 도구는 CLI/test 증적만으로 요구사항을 검증할 수 없을 때 보완적으로 사용
+- runtime에 필요한 UI 도구가 없으면 사용 불가 사실과 필요한 검증 범위를 증적에 기록하고 기존 재검증/에스컬레이션 루프를 따른다
 
 ### 도구 선택 의사결정 트리
-```
+```text
 QA 검증 작업 시작
-  └─ 페이지 복잡도/크기 평가
-       ├─ 일반적인 페이지 → OpenClaw Browser Tool (기본)
-       └─ 대형 페이지 / 토큰 예산 초과 우려
-            └─ agent-browser 보조 사용
+  └─ 결정론적 CLI/test 증적으로 검증 가능한가?
+       ├─ 가능 → CLI/test 실행 후 로그·리포트 증적 수집
+       └─ 불가, UI 검증 필요
+            └─ runtime의 사용 가능한 브라우저/검사 도구로 검증 후 증적 수집
+                 └─ 도구 없음 또는 검증 불가 → 증적 기록 후 기존 재검증/에스컬레이션 루프 적용
 ```

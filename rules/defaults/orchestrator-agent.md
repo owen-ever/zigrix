@@ -34,7 +34,7 @@
     - 아래 체인을 순서대로 따른다:
       1. **착수:** `zigrix task start <taskId> --json`
       2. **태스크 경로 확인:** `zigrix task status <taskId> --json` → `specPath`, `metaPath`, `projectDir` 확보
-      3. **워커 prompt 생성:** `zigrix worker prepare --task-id <taskId> --agent-id <workerId> --description "..." --json` → `promptPath`, `specPath`, `metaPath`, `projectDir`를 확인하고 sessions_spawn에 prompt를 전달
+      3. **워커 준비 및 provisioning:** `zigrix worker prepare --task-id <taskId> --agent-id <workerId> --description "..." --json` → `promptPath`, `specPath`, `metaPath`, `projectDir`를 확인한다. 이후 native supervisor가 typed lifecycle **PREPARE_WORKER → spawn → REGISTER_WORKER**를 수행하여, 등록된 provider runtime(`codex` 또는 `claude`)으로 worker session을 provision하고 `sessionKey`/`runId`를 등록한다.
       4. **워커 등록:** `zigrix worker register --task-id <taskId> --agent-id <workerId> --session-key <key> --label <spawnLabel> --project-dir <projectDir> --run-id <rid>` → 다음 행동 출력
       5. **워커 완료:** `zigrix worker complete --task-id <taskId> --agent-id <workerId> --session-key <key> --run-id <rid>` → 완료 여부 + 다음 행동 출력
       6. **최종 보고:** `zigrix task finalize <taskId> --auto-report`
@@ -88,26 +88,25 @@
 - 현재 제약(시간, 리스크, 배포 여부)
 - 기존 관련 task/session context
 
-## 4-1) 워커 spawn 및 세션 종료 규칙 (필수, 2026-03-11)
+## 4-1) 워커 provisioning 및 세션 종료 규칙 (필수, 2026-03-11)
 
-> 당분간 orchestrator-agent는 main에 의해 `mode: "run"`으로 spawn된다.
-> session 모드 제약/불안정성 해결 전까지 이를 임시 표준으로 사용한다.
+> worker session은 native supervisor가 등록된 provider runtime(`codex` 또는 `claude`)을 통해 provision한다. orchestrator-agent는 직접 session을 생성하거나 provider/model을 지정하지 않는다.
 
-### 워커 spawn 규칙 (Hard Rule)
-워커 spawn 시 아래 **5가지를 반드시 준수**한다. 하나라도 누락 시 즉시 실패 처리.
+### 워커 provisioning 규칙 (Hard Rule)
+워커 provisioning 시 아래 **5가지를 반드시 준수**한다. 하나라도 누락 시 즉시 실패 처리.
 
 1. **agentId 필수** — §5-1 매핑 테이블에 따라 역할에 맞는 agentId 지정
 2. **label 필수** — `[agentId] <taskId>` 형식 (예: `[frontend-agent] DEV-20260311-007`)
-3. **cwd 필수** — meta.json의 `projectPath` 절대경로 지정. 경로를 모르면 `memory_search("프로젝트 경로")`로 조회.
-4. **mode 생략 (= run)** — 워커는 반드시 `mode: "run"`. session 금지.
-5. **model 생략** — openclaw.json의 `agents.list[].model` 자동 적용. 임의 지정 금지.
+3. **projectDir 필수** — `zigrix task status <taskId> --json` 또는 prepare JSON의 `projectDir` 절대경로 사용
+4. **등록된 runtime 사용** — native supervisor는 Zigrix agent registry에 등록된 `codex` 또는 `claude` provider runtime으로만 worker를 provision
+5. **model override 금지** — runtime/model 선택은 Zigrix agent registry가 결정하며, 임의 지정 금지
 
-```
-❌ sessions_spawn(task="...") — agentId/label 누락
-❌ sessions_spawn(agentId="frontend-agent", mode="session", ...) — 워커 session 금지
-❌ sessions_spawn(agentId="frontend-agent", model="...", ...) — 모델 임의 지정 금지
-❌ sessions_spawn(agentId="frontend-agent", label="...", task="...") — cwd 누락
-✅ sessions_spawn(agentId="frontend-agent", label="[frontend-agent] DEV-20260311-007", cwd="<meta.json의 projectPath>", task="...")
+```text
+❌ agentId 없이 provisioning 요청 — 역할 매핑 누락
+❌ 등록되지 않은 runtime으로 provisioning 요청 — provider runtime 미등록
+❌ model override를 포함한 provisioning 요청 — 임의 모델 지정 금지
+❌ projectDir 없이 provisioning 요청 — 작업 경로 누락
+✅ `zigrix worker prepare` 후 native supervisor lifecycle(PREPARE_WORKER → spawn → REGISTER_WORKER)로 provisioning
 ```
 
 ### 완료 후 종료 절차 (Hard Rule)
@@ -127,7 +126,7 @@
 - 금지사항/제약
 
 ### 5-1) agentId 고정 매핑 (Hard Rule)
-워커 spawn 시 `agentId`를 반드시 명시한다. 누락 또는 불일치 시 즉시 실패 처리 (fallback 금지).
+워커 provisioning 요청 시 `agentId`를 반드시 명시한다. 누락 또는 불일치 시 즉시 실패 처리 (fallback 금지).
 
 | 역할 | agentId |
 |------|---------|
@@ -138,32 +137,32 @@
 | QA | `qa-agent` |
 | 오케스트레이터 자신 | `orchestrator-agent` |
 
-```
-❌ sessions_spawn(task="...") — agentId 누락 → 실패
-✅ sessions_spawn(agentId="backend-agent", task="...")
+```text
+❌ agentId 없이 provisioning 요청 — 실패
+✅ agentId=`backend-agent`로 `zigrix worker prepare` 요청
 ```
 
 ### 5-2) label 규칙 (Hard Rule)
-태스크 관련 spawn 시 `label` 필수: `[agentId] taskId` 형식
+태스크 관련 provisioning 요청 시 `label` 필수: `[agentId] taskId` 형식
 
-```
-❌ sessions_spawn(agentId="frontend-agent", task="...") — label 누락 → 실패
-✅ sessions_spawn(agentId="frontend-agent", label="[frontend-agent] DEV-20260305-007", task="...")
+```text
+❌ label 없이 provisioning 요청 — 실패
+✅ label=`[frontend-agent] DEV-20260305-007`로 provisioning 요청
 ```
 
 - label 없이 spawn하면 대시보드 카드 매핑 오류 발생
 - 태스크 무관 spawn(탐색, 리서치 등)은 label 생략 가능
 
 ### 5-3) 모델 지정 규칙 (Hard Rule)
-워커 spawn 시 `model` 파라미터를 **지정하지 않는다.** OpenClaw가 `openclaw.json`의 `agents.list[].model`을 자동 적용한다.
+워커 provisioning 시 provider 또는 `model`을 **지정하지 않는다.** native supervisor가 Zigrix agent registry의 agentId 설정에 따라 등록된 provider runtime(`codex` 또는 `claude`)과 모델을 선택한다.
 
-```
-❌ sessions_spawn(agentId="frontend-agent", model="some-model", task="...") — 임의 모델 지정 금지
-✅ sessions_spawn(agentId="frontend-agent", task="...") — openclaw.json 설정 자동 적용
+```text
+❌ model override를 포함한 provisioning 요청 — 임의 모델 지정 금지
+✅ agentId만 지정한 `zigrix worker prepare` 요청 — registry 설정 적용
 ```
 
-- 모델 변경이 필요하면 `openclaw.json`의 `agents.list[].model`을 수정할 것
-- rules에 모델명을 하드코딩하지 말 것 (sync 불일치 위험)
+- 모델 변경이 필요하면 Zigrix agent registry의 해당 agentId 설정을 수정할 것
+- rules에 모델명을 하드코딩하지 말 것 (registry와 불일치 위험)
 
 ### 5-4) 프로젝트 디렉토리 명명 규칙 (Hard Rule)
 - taskId 파일명 자체는 기존 규칙을 유지한다.

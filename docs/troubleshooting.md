@@ -9,38 +9,23 @@ zigrix onboard --yes
 zigrix doctor
 ```
 
-If you already onboarded, rerun targeted setup:
+If you already onboarded, rerun targeted agent setup:
 
 ```bash
-zigrix configure --section agents --section skills --section path --yes
+zigrix configure --section agents --yes
 ```
 
-## OpenClaw reports a skill symlink escape
+## `legacy_config_requires_reonboard` (exit 2)
 
-Bundled OpenClaw skills have a managed-copy steady state: every target under the OpenClaw skills root is a real directory. Do not repair this by creating or retaining a skill symlink.
-
-Rerun managed synchronization and inspect its per-skill `status`, `action`, `code`, and `message`:
+This diagnostic means Zigrix found a legacy configuration that cannot be used by the native supervisor. Preserve a backup before replacing it, then onboard again:
 
 ```bash
-zigrix configure --section skills --yes --json
+cp ~/.zigrix/zigrix.config.json ~/.zigrix/zigrix.config.json.backup
+zigrix onboard --yes
+zigrix doctor
 ```
 
-- `synchronized` means Zigrix installed, adopted, migrated, updated, or removed a managed target.
-- `unchanged` means the real managed directory already matches its baseline.
-- `conflict` preserves local drift, a foreign/broken link, or another unowned/unsafe target.
-- `failed` reports an operational error without claiming synchronization.
-
-An exact legacy link to the bundled source can be migrated automatically to a real managed directory. A foreign or broken link is not owned by Zigrix and remains a conflict. Do not force-overwrite it, replace it with another symlink, recursively copy over it, or delete conflict evidence.
-
-To recover a conflict:
-
-1. Preserve a backup of the conflicting target and its diagnostic output outside the loader-visible skills root.
-2. Compare it with the bundled skill and decide which local content must be retained.
-3. Resolve the ownership/drift conflict explicitly by relocating the foreign target or reconciling the real directory; never use a force overwrite.
-4. Rerun the same skills synchronization command.
-5. Confirm the outcome is `synchronized` or `unchanged` and that the installed target is a real directory.
-
-If synchronization was interrupted, rerun the same onboarding or skills configuration command. The durable journal rolls the operation forward from its recorded phase; it does not promise rollback. If recovery reports `recovery_tuple_conflict`, `cleanup_survivor_conflict`, or another conflict, preserve the transaction state and changed survivor for diagnosis instead of deleting the journal or target.
+Do not edit the legacy configuration in place or continue with the old runtime contract. Re-onboarding creates the native agent registry and supervisor-ready runtime configuration.
 
 ## A Task command reports `recoverable_in_doubt`
 
@@ -124,7 +109,3 @@ Rebuild dashboard bundle and retry:
 npm run build:dashboard
 zigrix dashboard
 ```
-
-## OpenClaw is not installed
-
-Core Zigrix commands can still work. OpenClaw is optional for the local file-backed core.

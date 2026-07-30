@@ -68,18 +68,19 @@ Zigrix 전용 웹 대시보드. `zigrix.config.json`이 가리키는 runtime sta
 - 실시간 push
 
 #### Tab 3: 대화 내역 (Conversation)
-- 에이전트별 세션 메시지 시간순 병합
-- 메시지 유형:
-  - assistant: 마크다운 렌더링
-  - user: 마크다운 렌더링
-  - toolCall: 도구명 뱃지 + arguments 요약 (debug mode)
-  - toolResult: 도구명 뱃지 + 결과 (debug mode)
-  - thinking: 접기/펼치기 (debug mode)
-- Debug 토글: 켜면 tool/thinking 표시, 끄면 assistant text만
-- 에이전트별 색상 + 이모지 구분
-- 자동 스크롤 (하단 근처 시)
-- **데이터 소스**: OpenClaw gateway sessions_history API 또는 세션 파일 직접 읽기
-- **OpenClaw 미설치 환경**: "OpenClaw 연동 필요" 안내 표시, 나머지 탭은 정상 동작
+- 태스크에 연결된 room의 네이티브 로그 프로젝션을 시간순으로 표시
+- 응답은 `ZigrixRoomConversationData`(`generatedAt`, `taskId`, `rooms`)이며, 각 room은 `roomId`, `taskId`, `leaseEpoch`, 이벤트(`seq`, `phase`, `timestamp`), steer 목록을 제공
+- 데이터는 supervisor IPC `room.project`에 `{ roomId }`를 전달해 읽으며, 태스크의 room 목록은 `rooms/*/manifest.json`에서 `taskId`로 읽기 전용 매칭
+- 이벤트는 room별 `seq`를 기준으로 정렬하고 roomId와 phase를 함께 표시
+- steer 상태는 `queued → delivered → consumed` 순서로 표시
+- `diagnostic` 상태는 `rejected` 또는 `delivery_unknown` 사유를 표시
+- `assumed` steer에는 assumed 뱃지를 표시하고, `in_flight` steer에는 전달 진행 상태를 표시
+- 사용자는 supervisor IPC `room.steer`로만 steer를 전송한다:
+  - `interrupt`: roomId, taskId, leaseEpoch, action, transport, idempotencyKey, payload[, turnId]
+  - `redirect`: roomId, taskId, leaseEpoch, action, interruptIdempotencyKey, inputIdempotencyKey, payload
+  - `assume_delivered`: roomId, taskId, leaseEpoch, action, steerId
+  - `resend`: roomId, taskId, leaseEpoch, action, transport, steerId
+- IPC 응답 후 room projection을 다시 읽어 확정 상태를 반영하며, 클라이언트는 전달 성공을 추정하지 않는다
 
 ### Status Bar (헤더 하단)
 - 상태별 태스크 수 (OPEN, IN_PROGRESS, BLOCKED, DONE_PENDING_REPORT, REPORTED)
@@ -157,10 +158,10 @@ Zigrix 전용 웹 대시보드. `zigrix.config.json`이 가리키는 runtime sta
 | `index.json` | 상태 프로젝션 (derived) |
 | `zigrix.config.json` | 에이전트/규칙 설정 |
 
-### Secondary: OpenClaw Gateway API (대화 내역)
-- `sessions_history` — 에이전트 세션 메시지 조회
-- fallback: 세션 파일 직접 읽기 (`~/.openclaw/agents/<agentId>/sessions/`)
-- OpenClaw 미설치: 대화 내역 탭만 비활성, 나머지 정상
+### Secondary: Native supervisor room projection (대화 내역)
+- `room.project` IPC: `{ roomId }`로 `RoomProjectionData`를 조회
+- `room.steer` IPC: interrupt, redirect, assume_delivered, resend의 closed request를 전송
+- room manifest는 태스크와 room의 읽기 전용 연결에만 사용하며, 대시보드는 room 상태나 manifest를 직접 수정하지 않음
 
 ### Dashboard Config: `path.join(paths.baseDir, "dashboard.json")`
 - 관리자 계정 해시
@@ -182,9 +183,9 @@ meta.json.status > events 기반 추론(inferTaskStatus) > index.json
 ```
 meta.json에 status 필드가 있으면 그것이 SoT. 없거나 stale할 경우 이벤트 기반 추론 fallback.
 
-### 4. 머지 로직 성능 개선
-매 업데이트마다 전체 JSON 직렬화 + 문자열 비교를 반복하면 태스크/대화가 커질수록 병목이 생길 수 있다.
-→ 이벤트 카운트 + 마지막 timestamp 기반 경량 비교로 교체. 전체 직렬화는 디버그 전용.
+### 4. 대화 프로젝션 머지 성능 개선
+매 업데이트마다 전체 room projection을 JSON 직렬화 + 문자열 비교하면 room/steer가 커질수록 병목이 생길 수 있다.
+→ roomId별 마지막 event `seq`와 steer 상태 기반 경량 비교로 교체. 전체 직렬화는 디버그 전용.
 
 ### 5. Rate Limit
 IP 기반 윈도우 카운터, 5회/분 초과 시 429.
@@ -222,7 +223,7 @@ zigrix dashboard --port 3939  # explicit port override
 4. 좌측 Task List
 5. 우측 태스크 상세 탭
 6. 우측 이벤트 로그 탭
-7. 우측 대화 내역 탭 (OpenClaw 연동 + 미설치 fallback)
+7. 우측 대화 내역 탭 (native room projection + supervisor steer)
 8. SSE 실시간 (재연결 정합성 포함)
 9. CLI 통합 (`zigrix dashboard [--port]` foreground 모델)
 ound 모델)

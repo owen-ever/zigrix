@@ -56,14 +56,14 @@ Zigrix의 설정을 코드 하드코딩이 아니라 schema 기반 계약으로 
       "orch-main": {
         "label": "orch-main",
         "role": "orchestrator",
-        "runtime": "openclaw",
+        "runtime": "codex",
         "enabled": true,
         "metadata": {}
       },
       "qa-main": {
         "label": "qa-main",
         "role": "qa",
-        "runtime": "openclaw",
+        "runtime": "claude",
         "enabled": true,
         "metadata": {}
       }
@@ -103,6 +103,9 @@ Role values are normalized automatically. Aliases like `"infra"` become `"system
 - same agent in both participants and excluded → validation error
 - participants/excluded referencing unknown agent → validation error
 
+### Runtime selection
+- Agent `runtime` values are a closed set: `"codex"` or `"claude"`.
+- The former `openclaw` config section has been removed. Legacy configurations fail with `legacy_config_requires_reonboard` (exit 2); run `zigrix onboard` to create a native configuration.
 ## rules
 ```json
 {

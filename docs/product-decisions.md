@@ -3,9 +3,9 @@
 ## Status
 Accepted unless superseded here.
 
-## D-001 Product identity
-- Decision: Zigrix is a **multi-project parallel task orchestration CLI** for OpenClaw agent environments.
-- Why: keeps scope focused on the real operational model: multiple tasks across different projects running in parallel, managed centrally.
+## D-001 Product identity — **Superseded** (native gateway cutover)
+- Decision: Zigrix was a **multi-project parallel task orchestration CLI** for OpenClaw agent environments.
+- Superseded rationale: Zigrix now operates through its native gateway and provider runtime; see [runtime flow](runtime-flow.md).
 
 ## D-002 Implementation language
 - Decision: the primary implementation is **Node/TypeScript at the repository root**.
@@ -20,9 +20,9 @@ Accepted unless superseded here.
 - Decision: support **`npm install zigrix`** after the release and onboarding flow stabilizes.
 - Why: it matches the Node implementation and the desired public install surface.
 
-## D-005 OpenClaw integration model
+## D-005 OpenClaw integration model — **Superseded** (native gateway cutover)
 - Decision: ship **pluginless skill pack** first.
-- Why: keeps Zigrix as a real standalone CLI while still being directly usable by OpenClaw agents.
+- Superseded rationale: the native gateway and provider runtime replace the companion integration; see [runtime flow](runtime-flow.md).
 
 ## D-006 Support matrix
 - Decision: support **macOS and Linux first**.
@@ -53,7 +53,7 @@ Accepted unless superseded here.
 
 ## D-011 Human vs agent ownership model
 - Decision: the **human operator path ends at install + `zigrix onboard`** in the common case.
-- Why: Zigrix is intended to be configured once by the operator and then used day-to-day by OpenClaw agents.
+- Why: Zigrix is configured once by the operator and then used day-to-day through its native supervisor runtime.
 
 ## D-012 Public command-surface target
 - Decision: the intended public flow is:
@@ -63,12 +63,9 @@ Accepted unless superseded here.
   - recovery: `zigrix reset`
 - Why: this separates first-run UX from low-level operational commands.
 
-## D-013 OpenClaw onboarding contract
-- Decision: when OpenClaw is present, onboarding must cover:
-  - gateway-visible PATH access to `zigrix`
-  - Zigrix skill registration for OpenClaw
-  - readiness verification after setup
-- Why: install alone is not enough for agent usability in an OpenClaw environment.
+## D-013 OpenClaw onboarding contract — **Superseded** (native gateway cutover)
+- Decision: onboarding covered gateway-visible PATH access, skill registration, and readiness verification.
+- Superseded rationale: native onboarding provisions the Zigrix supervisor and provider sessions instead; see [runtime flow](runtime-flow.md).
 
 ## D-014 Optional workspace-context assist
 - Decision: writing helper context into workspace notes (for example `TOOLS.md`) is optional and should remain an explicit/add-on path.
@@ -91,3 +88,7 @@ Accepted unless superseded here.
 - Decision: Zigrix ships its own **dedicated dashboard**, separate from any prior environment-specific dashboard implementation.
 - Why: the dashboard must be self-contained and bundled with the CLI, so any Zigrix installation can visualize orchestration state without external dependencies.
 - Scope: task status, execution unit progress, evidence completeness, agent activity. Details TBD.
+
+## D-019 Native runtime boundary
+- Decision: physically remove the OpenClaw integration and accept only `codex` or `claude` as agent runtime values.
+- Why: a closed native runtime set makes the gateway, supervisor, and provider-session contract explicit.

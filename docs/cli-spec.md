@@ -12,31 +12,55 @@
 
 ## Task command model
 
-Stable Task command names:
+Executable command hierarchy:
 
 ```text
 zigrix task
-├─ create-task
+├─ create
+├─ list
+├─ status <taskId>
 ├─ bind-orchestrator
-├─ start
-├─ block
-├─ resume
-├─ finalize
-├─ report
-├─ block-request
-├─ stale-detected
-├─ ack-block-request
-├─ reject-block-request
-├─ prepare-worker
-├─ register-worker
-├─ submit-unit-result
-├─ approve-unit-result
-├─ reject-unit-result
-├─ expire-assignment
-└─ reassign-worker
+├─ events [taskId]
+├─ progress
+├─ stale
+├─ start <taskId>
+├─ block <taskId>
+├─ resume <taskId>
+├─ finalize <taskId>
+├─ report <taskId>
+├─ block-request <taskId>
+├─ requests <taskId>
+├─ ack-block-request <taskId>
+└─ reject-block-request <taskId>
+
+zigrix worker
+├─ prepare
+├─ register
+├─ submit
+├─ resubmit
+├─ approve
+├─ reject
+├─ expire
+└─ reassign
 ```
 
 Transport-specific flags are not part of this document until their integration signatures are stable. JSON command payloads use the binding fields below; clients must not synthesize missing values from role names or local configuration.
+
+## Native runtime commands
+
+```text
+zigrix runtime
+├─ codex-demo
+├─ scenario-demo
+└─ room-tail
+```
+
+`runtime codex-demo` requires `--title`, `--description`, and `--prompt`. It accepts `--project-dir`, `--task-id`, `--room-id`, `--codex-bin`, repeatable `--codex-arg`, `--timeout-ms` (1–600000 ms), and `--json`. Omitting `--codex-arg` invokes the configured Codex binary with `app-server`. Human mode prints the ordered room lifecycle and final result to stdout while the leader supervisor owns the provider child. JSON mode suppresses progress and emits exactly one final result object to stdout; stderr remains reserved for actionable failures.
+
+A successful demo creates one Task and one room, opens exactly one orchestrator and one worker Codex session, persists accepted evidence and the digest-bound report, and reaches `REPORTED`. Authentication failure is a pre-bind outcome: the Task stays `OPEN`, the supervisor records an unresolved provider-auth request, the room records `ROOM_BLOCKED`, and the command returns an integration failure. Ambiguous provider delivery is fail-closed and is never retried automatically.
+`runtime scenario-demo` requires `--title`, `--description`, and `--prompt`; `--repo` defaults to the current directory. It accepts `--codex-bin`, `--claude-bin`, `--timeout-ms` (1–600000 ms), and `--json`. It requires the local leader supervisor because its scheduler, live-session registry, and recovery handle are not available to an attached IPC client. It runs a Codex room and a Claude room in isolated worktrees, prints one result per room, and exits 5 when either room fails.
+
+`runtime room-tail --room-id <id>` reads the append-only room observability log. It does not reconstruct or mutate authoritative Task or evidence state.
 
 ## Authority and binding fields
 

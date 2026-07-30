@@ -27,9 +27,14 @@ Zigrix는 6가지 표준 에이전트 역할을 정의하고, 태스크 디스�
 zigrix onboard --yes
 ```
 
-OpenClaw의 `openclaw.json`에 등록된 에이전트를 자동 감지하여:
-1. 에이전트 id / theme에서 역할을 추론 (예: `qa-agent` → `qa`, `backend-agent` → `backend`)
-2. `orchestratorId`를 자동 설정 (첫 번째 orchestrator 역할 에이전트)
+에이전트는 네이티브 레지스트리에서 관리한다. 각 에이전트는 id, 역할, provider runtime을 명시적으로 등록한다:
+
+```bash
+zigrix agent add --id my-orch-agent --role orchestrator --runtime codex
+zigrix agent add --id my-qa-agent --role qa --runtime claude
+```
+
+`zigrix onboard`은 등록된 에이전트에서 역할을 선택하고, orchestrator 역할의 에이전트를 `orchestratorId`로 설정한다.
 
 인터랙티브 모드 (`--yes` 없이):
 ```bash

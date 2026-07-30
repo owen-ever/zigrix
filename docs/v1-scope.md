@@ -21,7 +21,7 @@ Ship Zigrix as an open-source ready Node/TypeScript CLI for local, file-backed m
 - doctor diagnostics
 - bundled web dashboard launch command (`zigrix dashboard`, default port 3838)
 - safe reset for config/template/state recovery
-- PATH stabilization + OpenClaw skill auto-registration
+- native supervisor lifecycle and native agent runtime registration for `codex` and `claude`
 - install / build / smoke / release docs
 - CI + release asset generation path
 
@@ -40,7 +40,7 @@ Zigrix v1 is considered ready when a new user can:
 2. recoverability over clever mutation UX
 3. machine-readable output stability
 4. local-first execution
-5. OpenClaw-friendly but not OpenClaw-dependent core behavior
+5. native supervisor-driven, provider-neutral local execution
 
 ## Deferred to Post-v1
 - live agent spawning / dispatch runtime integration

@@ -23,7 +23,7 @@ High-priority reports include:
 - unsafe shell execution paths
 - path traversal or file overwrite issues
 - secrets leakage in logs/output
-- unsafe OpenClaw integration behavior
+- unsafe native supervisor or provider session behavior
 - release asset integrity weaknesses
 
 ## Hardening goals

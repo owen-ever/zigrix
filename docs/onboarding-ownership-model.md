@@ -8,7 +8,7 @@ Zigrix is not meant to be a CLI that the human operator uses every day.
 
 The intended split is:
 - **Human operator:** install Zigrix, run `zigrix onboard`, confirm the environment is ready, then stop.
-- **OpenClaw agents:** use Zigrix operational commands for orchestration work.
+- **Native supervisor:** run provider sessions through registered `codex` or `claude` agents and coordinate orchestration work.
 
 ## Canonical public flow
 
@@ -31,9 +31,9 @@ Advanced / exceptional paths:
   - workspace / project root
   - orchestration participant agents
   - rule preset / defaults
-  - OpenClaw integration consent when applicable
 
-### OpenClaw agent responsibilities
+### Native supervisor responsibilities
+- start and coordinate registered `codex` or `claude` provider sessions
 - create and manage tasks
 - prepare/register/complete worker assignments
 - collect and merge evidence
@@ -42,9 +42,9 @@ Advanced / exceptional paths:
 - use recovery commands during maintenance or troubleshooting
 
 ## Onboard requirements
-When OpenClaw is detected, `zigrix onboard` must treat these as first-class setup steps:
-1. ensure the `zigrix` binary is reachable from the OpenClaw gateway-visible PATH
-2. register Zigrix skill-pack content so OpenClaw agents can load it
+`zigrix onboard` must establish the local runtime state, agent registry, and supervisor readiness:
+1. select the workspace / project root and orchestration defaults
+2. register the participating native agents and their `codex` or `claude` runtimes
 3. verify readiness after setup
 
 Optional:

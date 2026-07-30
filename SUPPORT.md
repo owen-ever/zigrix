@@ -23,4 +23,4 @@ Please include:
 - security-sensitive reports: follow `SECURITY.md`, do not post publicly first
 
 ## Support boundary
-Zigrix currently supports the local file-backed CLI flow on macOS/Linux first. OpenClaw integration is supported as an optional companion path, not a mandatory runtime dependency.
+Zigrix supports the native standalone CLI and supervisor runtime on macOS/Linux first.

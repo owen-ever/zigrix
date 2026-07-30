@@ -1,53 +1,48 @@
 # Support Matrix
 
-## Canonical OpenClaw compatibility
+## Native provider runtimes
 
-`support/openclaw-versions.json` is the sole authority for supported OpenClaw skill layouts. The delimited table below mirrors it exactly. A listed version is an exact version, not a minimum, prefix, or implied range.
+| Runtime | Status | Measured integration |
+|---|---|---|
+| Codex CLI app-server | supported | Native supervisor sessions using Codex orchestrator and worker threads |
+| Claude CLI | supported | Native supervisor sessions using local Claude sessions |
 
-<!-- BEGIN OPENCLAW SUPPORT MATRIX -->
-| OpenClaw version | Skill layout |
-|---|---|
-| 2026.4.26 | managed-real-copy |
-<!-- END OPENCLAW SUPPORT MATRIX -->
-
-Managed-copy support means Zigrix registers skills as real directories and keeps loader-invisible provenance for safe adoption, migration, update, removal, conflict detection, and recovery. OpenClaw absent remains supported for the standalone CLI; no unlisted OpenClaw release is claimed.
+The runtime names above are the supported provider interfaces. Zigrix does not claim compatibility with unmeasured provider versions, wrappers, or APIs.
 
 ## Current target
 
 | Area | Status | Notes |
 |---|---|---|
-| macOS | target | primary dev and smoke-test platform |
+| macOS | target | primary development and smoke-test platform |
 | Linux | target | first-class supported platform |
-| Windows | later | explicitly not first-wave |
+| Windows | later | not part of the first release wave |
 | Node.js 22+ | supported | current runtime floor |
-| OpenClaw installed | preferred | canonical operator environment |
-| OpenClaw absent | supported | core CLI can still work, but this is not the primary user story |
+| Rooms and worktrees | supported | native durable coordination and project isolation |
+| Web dashboard | supported | native task and room projection |
 
 ## Release guarantees by stage
 
 | Stage | Install path | Guarantees |
 |---|---|---|
-| `0.x` prerelease | source / install.sh or preview release artifacts | best effort, rapid iteration |
-| `0.x` release | GitHub Release assets + npm | default install path exists, but command/output compatibility may still evolve before `1.0.0` |
-| `1.x+` | GitHub Release assets + npm | documented install/onboard/upgrade/uninstall and smoke-tested release with stronger compatibility expectations |
+| `0.x` prerelease | source / `install.sh` or preview release artifacts | best effort, rapid iteration |
+| `0.x` release | GitHub Release assets + npm | documented commands exist, while output compatibility may evolve before `1.0.0` |
+| `1.x+` | GitHub Release assets + npm | documented install, onboard, upgrade, uninstall, and smoke-tested release with stronger compatibility expectations |
 
 ## Intended ownership model
-- human operator: install Zigrix and run `zigrix onboard`
-- OpenClaw agents: perform routine Zigrix operations afterwards
-- `configure` / `reset`: maintenance and recovery paths
+
+- operator: install Zigrix, run `zigrix onboard`, and configure the agent registry
+- native supervisor: owns provider sessions, rooms, and steering delivery
+- `zigrix configure` and `zigrix reset`: maintenance and recovery paths
 
 ## Out of scope for first public release
+
 - Windows native installer polish
 - Homebrew tap
-- OpenClaw companion plugin
 - standalone binary packaging
 
 ## Required external assumptions
+
 - writable project directory
 - Node.js 22+
+- Codex CLI app-server and/or Claude CLI available for the registered agents
 - shell environment capable of running `install.sh`
-
-## OpenClaw-specific notes
-- canonical onboarding makes `zigrix` reachable from the OpenClaw gateway-visible PATH, using a CLI symlink only when needed
-- canonical onboarding registers the Zigrix skill pack as managed real directories; skill registration is not a symlink mechanism
-- core Zigrix commands avoid a hard dependency on OpenClaw internals
