@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { strictCanonicalJsonData } from '../../state/task-store.js';
 import { readRoomManifest } from '../rooms/manifest.js';
-import { appendSteerJournalWhileLocked, digestSteerIntent, readSteerJournal, SteerConflictError, steerIdFor, steerTransportForRecipient, withSteerRoomLock, type SteerJournalEvent, type SteerTransport } from './journal.js';
+import { appendSteerJournalWhileLocked, digestSteerIntent, readSteerJournal, STEER_REASON_MAXIMUM_BYTES, SteerConflictError, steerIdFor, steerTransportForRecipient, withSteerRoomLock, type SteerJournalEvent, type SteerTransport } from './journal.js';
 
 export type { SteerTransport } from './journal.js';
 export type SteerKind = 'input' | 'interrupt';
@@ -24,12 +24,24 @@ function appendFromIntent(baseDir: string, intent: SteerJournalEvent, leaseEpoch
   return appendSteerJournalWhileLocked(baseDir, { roomId: intent.roomId, steerId: intent.steerId, leaseEpoch, recipient: intent.recipient, actor, phase, at: now, idempotencyKey: intent.idempotencyKey, digest: intent.digest, kind: intent.kind, ...(intent.payload === undefined ? {} : { payload: intent.payload }), ...(intent.turnId === undefined ? {} : { turnId: intent.turnId }), ...extra });
 }
 function sendingRequest(event: SteerJournalEvent) { return { roomId: event.roomId, steerId: event.steerId, transport: steerTransportForRecipient(event.recipient), kind: event.kind, payload: event.payload, ...(event.turnId === undefined ? {} : { turnId: event.turnId }), attempt: event.attempt!, attemptId: event.attemptId! }; }
+function boundedReason(reason: string): string {
+  let bounded = Buffer.from(reason, 'utf8').subarray(0, STEER_REASON_MAXIMUM_BYTES).toString('utf8');
+  while (Buffer.byteLength(bounded, 'utf8') > STEER_REASON_MAXIMUM_BYTES) bounded = bounded.slice(0, -1);
+  return bounded;
+}
 function complete(baseDir: string, request: SteerJournalEvent, actor: string, now: (() => Date) | undefined, phase: 'acknowledged' | 'rejected' | 'delivery_unknown', extra: Partial<SteerJournalEvent>): SteerJournalEvent {
   return withSteerRoomLock(baseDir, request.roomId, () => { assertLease(baseDir, request.roomId, request.leaseEpoch); const events = readSteerJournal(baseDir, request.roomId); const current = latest(events, request.steerId); if (!current || current.phase !== 'sending' || current.attemptId !== request.attemptId) throw new StaleSteerTransitionError(request.roomId, request.steerId); return appendFromIntent(baseDir, intentFor(events, request.steerId), request.leaseEpoch, phase, actor, clock(now), extra); });
 }
 async function deliver(input: { baseDir: string; provider: SteerProvider; actor: string; now?: () => Date }, sending: SteerJournalEvent): Promise<SteerJournalEvent> {
-  try { const result = await input.provider(sendingRequest(sending)); return result.acknowledged ? complete(input.baseDir, sending, input.actor, input.now, 'acknowledged', { ackSource: 'provider_ack' }) : complete(input.baseDir, sending, input.actor, input.now, 'rejected', { reason: result.reason ?? 'Provider rejected steer write' }); }
-  catch (error) { if (error instanceof StaleSteerTransitionError || error instanceof StaleSteerLeaseError) throw error; return complete(input.baseDir, sending, input.actor, input.now, 'delivery_unknown', { reason: error instanceof Error ? error.message : 'Provider write outcome is unknown' }); }
+  try {
+    const result = await input.provider(sendingRequest(sending));
+    return result.acknowledged
+      ? complete(input.baseDir, sending, input.actor, input.now, 'acknowledged', { ackSource: 'provider_ack' })
+      : complete(input.baseDir, sending, input.actor, input.now, 'rejected', { reason: boundedReason(result.reason ?? 'Provider rejected steer write') });
+  } catch (error) {
+    if (error instanceof StaleSteerTransitionError || error instanceof StaleSteerLeaseError) throw error;
+    return complete(input.baseDir, sending, input.actor, input.now, 'delivery_unknown', { reason: boundedReason(error instanceof Error ? error.message : 'Provider write outcome is unknown') });
+  }
 }
 
 /** Durably create an intent and its exact provider write before calling the provider. */

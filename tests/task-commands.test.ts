@@ -25,7 +25,7 @@ import {
 } from '../src/state/task-commands.js';
 import { MAX_UNIT_ID_LENGTH, type CommitResult, type OrchestratorPrincipal, type PendingCommit, type TaskMetadataV2 } from '../src/state/task-model.js';
 import { resolvePaths, type ZigrixPaths } from '../src/state/paths.js';
-import { acquireCreateLock, acquireTaskLock, canonicalJson, digestValue, normalizeLegacyV1, readTaskMetadata, TASK_METADATA_DEFAULT_MAXIMUM_BYTES, TaskMetadataReadLimitError, taskStorePaths } from '../src/state/task-store.js';
+import { acquireCreateLock, acquireTaskLock, atomicReplaceMetadata, canonicalJson, digestValue, normalizeLegacyV1, readTaskMetadata, TASK_METADATA_DEFAULT_MAXIMUM_BYTES, TASK_METADATA_SCAN_DEFAULT_MAXIMUM_CANDIDATES, TaskMetadataReadLimitError, taskStorePaths } from '../src/state/task-store.js';
 
 import { listTasks, updateTaskStatus } from '../src/state/tasks.js';
 import { verifyState } from '../src/state/verify.js';
@@ -1171,6 +1171,42 @@ describe('task command authority and recovery', () => {
     ((tampered.reviewPolicy as Record<string, unknown>).security as Record<string, unknown>).agentIds = ['not-required'];
     fs.writeFileSync(metadataPath, `${JSON.stringify(tampered, null, 2)}\n`);
     expect(() => readTaskMetadata(paths, created.taskId)).toThrow(/requiredAgents/);
+  });
+  it('allows the 101st task index rebuild and recovery without inheriting doctor scan limits', () => {
+    const paths = makePaths();
+    // Two real commands bracket the budget; the remaining snapshots are cloned directly.
+    // The contract under test is that the authoritative rebuild is not bounded by doctor's
+    // candidate budget, which needs many readable snapshots, not many command pipelines.
+    const filler = create(paths, 'index-filler');
+    for (let index = 2; index <= TASK_METADATA_SCAN_DEFAULT_MAXIMUM_CANDIDATES; index += 1) {
+      const taskId = `${filler.taskId}-clone-${index}`;
+      atomicReplaceMetadata(paths, {
+        ...filler,
+        taskId,
+        ...(filler.lastReceipt === undefined ? {} : { lastReceipt: { ...filler.lastReceipt, taskId } }),
+      });
+    }
+    const last = create(paths, `index-${TASK_METADATA_SCAN_DEFAULT_MAXIMUM_CANDIDATES + 1}`);
+
+    const event = readAudit(paths).events.find((item) => item.commandId === `create-index-${TASK_METADATA_SCAN_DEFAULT_MAXIMUM_CANDIDATES + 1}`);
+    expect(event).toBeDefined();
+    const pending: PendingCommit = {
+      operation: 'CREATE_TASK', commandId: last.lastReceipt!.commandId, payloadDigest: last.lastReceipt!.payloadDigest,
+      revisionAfter: last.revision, phase: 'AUDIT_DURABLE', event: event!, receipt: last!.lastReceipt!,
+    };
+    atomicReplaceMetadata(paths, { ...last, pendingCommit: pending });
+
+    const recovered = recoverPendingCommit(paths, readTaskMetadata(paths, last.taskId)!);
+    expect(recovered.ok).toBe(true);
+    if (recovered.ok) expect(recovered.snapshot.pendingCommit).toBeUndefined();
+  });
+  it('refuses oversized metadata before replacing the readable durable snapshot', () => {
+    const paths = makePaths();
+    const snapshot = create(paths, 'metadata-write-bound');
+    const oversized = { ...snapshot, description: 'x'.repeat(TASK_METADATA_DEFAULT_MAXIMUM_BYTES) };
+
+    expect(() => atomicReplaceMetadata(paths, oversized)).toThrow(/exceeds maximum readable size/);
+    expect(readTaskMetadata(paths, snapshot.taskId)).toEqual(snapshot);
   });
   it('rejects oversized metadata using fstat before allocating file contents', () => {
     const paths = makePaths();

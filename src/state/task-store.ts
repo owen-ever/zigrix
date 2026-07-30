@@ -1060,15 +1060,24 @@ export function readTaskMetadataBytes(paths: ZigrixPaths, taskId: string): Buffe
 
 function fsyncDirectory(directory: string): void { const fd = fs.openSync(directory, 'r'); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); } }
 
+function serializeSnapshot(snapshot: TaskMetadataV2): string {
+  const serialized = `${JSON.stringify(snapshot, null, 2)}\n`;
+  if (Buffer.byteLength(serialized, 'utf8') > TASK_METADATA_DEFAULT_MAXIMUM_BYTES) {
+    throw new TaskContractError('metadata_invalid', `Snapshot exceeds maximum readable size of ${TASK_METADATA_DEFAULT_MAXIMUM_BYTES} bytes`);
+  }
+  return serialized;
+}
+
 export function atomicReplaceMetadata(paths: ZigrixPaths, snapshot: TaskMetadataV2): AtomicReplaceResult {
   parseV2(paths, snapshot, canonicalTaskId(snapshot.taskId));
+  const serialized = serializeSnapshot(snapshot);
   const target = taskStorePaths(paths, snapshot.taskId).metadata;
   fs.mkdirSync(path.dirname(target), { recursive: true });
   const temp = `${target}.${process.pid}.${crypto.randomUUID()}.tmp`;
   const fd = fs.openSync(temp, 'wx', 0o600);
   let renameAttempted = false;
   try {
-    try { fs.writeFileSync(fd, `${JSON.stringify(snapshot, null, 2)}\n`); fs.fsyncSync(fd); }
+    try { fs.writeFileSync(fd, serialized); fs.fsyncSync(fd); }
     finally { fs.closeSync(fd); }
     renameAttempted = true;
     fs.renameSync(temp, target);
@@ -1083,12 +1092,13 @@ export function atomicReplaceMetadata(paths: ZigrixPaths, snapshot: TaskMetadata
 
 export function writeCreateSnapshotExclusive(paths: ZigrixPaths, snapshot: TaskMetadataV2): void {
   parseV2(paths, snapshot, canonicalTaskId(snapshot.taskId));
+  const serialized = serializeSnapshot(snapshot);
   const target = taskStorePaths(paths, snapshot.taskId).metadata;
   fs.mkdirSync(path.dirname(target), { recursive: true });
   const temp = `${target}.${process.pid}.${crypto.randomUUID()}.create`;
   const fd = fs.openSync(temp, 'wx', 0o600);
   try {
-    try { fs.writeFileSync(fd, `${JSON.stringify(snapshot, null, 2)}\n`); fs.fsyncSync(fd); }
+    try { fs.writeFileSync(fd, serialized); fs.fsyncSync(fd); }
     finally { fs.closeSync(fd); }
   } catch (error) {
     fs.rmSync(temp, { force: true });

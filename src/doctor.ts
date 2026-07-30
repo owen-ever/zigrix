@@ -9,7 +9,7 @@ import type { ZigrixPaths } from './state/paths.js';
 import { probeSupervisor } from './runtime/supervisor.js';
 import { readRoomManifest } from './runtime/rooms/manifest.js';
 import { buildFreshTaskIndex, readAudit, type TaskIndex } from './state/task-audit.js';
-import { TaskMetadataReadLimitError } from './state/task-store.js';
+import { TASK_METADATA_DEFAULT_MAXIMUM_BYTES, TASK_METADATA_SCAN_DEFAULT_MAXIMUM_CANDIDATES, TaskMetadataReadLimitError } from './state/task-store.js';
 
 import { validateTaskIndex } from './state/verify.js';
 
@@ -207,7 +207,10 @@ function graphReadiness(paths: ZigrixPaths): ReadinessCheck[] {
 
   const projectionStart = Date.now();
   try {
-    const freshIndex = buildFreshTaskIndex(paths);
+    const freshIndex = buildFreshTaskIndex(paths, {
+      maximumBytes: TASK_METADATA_DEFAULT_MAXIMUM_BYTES,
+      maximumCandidates: TASK_METADATA_SCAN_DEFAULT_MAXIMUM_CANDIDATES,
+    });
     const stale = persistedIndex !== undefined && JSON.stringify(
       [...persistedIndex.tasks].sort((left, right) => left.taskId.localeCompare(right.taskId)),
     ) !== JSON.stringify([...freshIndex.tasks].sort((left, right) => left.taskId.localeCompare(right.taskId)));

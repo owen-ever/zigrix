@@ -10,7 +10,10 @@ export type SteerAckSource = 'provider_ack' | 'operator_assumed';
 export type SteerTransport = 'codex' | 'claude';
 export const STEER_JOURNAL_DEFAULT_MAXIMUM_BYTES = 256 * 1024;
 export const STEER_PAYLOAD_MAXIMUM_BYTES = 32 * 1024;
-const STEER_SENDING_RESERVATION_BYTES = 64 * 1024;
+export const STEER_REASON_MAXIMUM_BYTES = 32 * 1024;
+const MAXIMUM_STEER_ACTOR = '\uffff'.repeat(256);
+const MAXIMUM_STEER_ATTEMPT_ID = '\uffff'.repeat(256);
+const MAXIMUM_STEER_TIMESTAMP = new Date(8.64e15).toISOString();
 
 
 export type SteerJournalEvent = {
@@ -130,7 +133,7 @@ function parseEvent(value: unknown, roomId: string): SteerJournalEvent {
   if (event.digest !== digestSteerIntent({ recipient: event.recipient, kind: event.kind, payload, ...(event.turnId === undefined ? {} : { turnId: event.turnId }) })) throw new Error('Invalid steer journal digest');
   if (event.phase === 'sending' && (!Number.isSafeInteger(event.attempt) || (event.attempt ?? 0) < 1 || typeof event.attemptId !== 'string' || event.attemptId.length === 0 || event.attemptId.length > 256 || !timestamp(event.startedAt))) throw new Error('Invalid sending steer journal event');
   if (event.phase === 'acknowledged' && event.ackSource !== 'provider_ack' && event.ackSource !== 'operator_assumed') throw new Error('Invalid acknowledged steer journal event');
-  if ((event.phase === 'rejected' || event.phase === 'delivery_unknown') && typeof event.reason !== 'string') throw new Error('Invalid terminal steer journal event');
+  if ((event.phase === 'rejected' || event.phase === 'delivery_unknown') && (typeof event.reason !== 'string' || Buffer.byteLength(event.reason, 'utf8') > STEER_REASON_MAXIMUM_BYTES)) throw new Error('Invalid terminal steer journal event');
   return { ...event, payload } as SteerJournalEvent;
 }
 
@@ -215,6 +218,29 @@ export function readSteerJournal(baseDir: string, roomId: string, maximumBytes =
 function ensureJournalDirectories(baseDir: string, roomId: string): string {
   return validateJournalAncestors(baseDir, roomId, true);
 }
+function reservationBytes(event: SteerJournalEvent, phase: 'sending' | 'rejected'): number {
+  const row = {
+    schemaVersion: 1,
+    roomId: event.roomId,
+    seq: Number.MAX_SAFE_INTEGER,
+    steerId: event.steerId,
+    leaseEpoch: Number.MAX_SAFE_INTEGER,
+    recipient: event.recipient,
+    actor: MAXIMUM_STEER_ACTOR,
+    phase,
+    at: MAXIMUM_STEER_TIMESTAMP,
+    idempotencyKey: event.idempotencyKey,
+    digest: event.digest,
+    kind: event.kind,
+    payload: event.payload,
+    ...(event.turnId === undefined ? {} : { turnId: event.turnId }),
+    ...(phase === 'sending'
+      ? { attempt: Number.MAX_SAFE_INTEGER, attemptId: MAXIMUM_STEER_ATTEMPT_ID, startedAt: MAXIMUM_STEER_TIMESTAMP }
+      : { reason: 'x'.repeat(STEER_REASON_MAXIMUM_BYTES) }),
+  };
+  return Buffer.byteLength(`${JSON.stringify(row)}\n`, 'utf8');
+}
+
 
 /** Caller must own the room lock. Each append is durable before returning. */
 export function appendSteerJournalWhileLocked(baseDir: string, event: Omit<SteerJournalEvent, 'schemaVersion' | 'seq'>): SteerJournalEvent {
@@ -225,7 +251,9 @@ export function appendSteerJournalWhileLocked(baseDir: string, event: Omit<Steer
   validateJournal([...events, appended], event.roomId);
   const filename = ensureJournalDirectories(baseDir, event.roomId);
   const serialized = `${JSON.stringify(appended)}\n`;
-  const reservation = appended.phase === 'intent_durable' ? STEER_SENDING_RESERVATION_BYTES : 0;
+  const reservation = appended.phase === 'intent_durable'
+    ? reservationBytes(appended, 'sending') + reservationBytes(appended, 'rejected')
+    : appended.phase === 'sending' ? reservationBytes(appended, 'rejected') : 0;
   const fd = fs.openSync(filename, fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
   try {
     const stat = fs.fstatSync(fd);

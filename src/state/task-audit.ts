@@ -6,6 +6,7 @@ import type { ZigrixPaths } from './paths.js';
 import { TaskContractError, type TaskAuditEvent, type TaskMetadataV2 } from './task-model.js';
 import { acquireDirectoryLock, scanV2Metadata, validateTaskAuditEvent, type LockHandle } from './task-store.js';
 
+export type TaskIndexScanPolicy = { maximumBytes?: number | null; maximumCandidates?: number | null };
 export type AuditDiagnostic = { kind: 'torn_tail_quarantined'; source: string; quarantine: string; byteLength: number };
 export type AuditRead = { events: TaskAuditEvent[]; diagnostics: AuditDiagnostic[] };
 export type TaskIndexEntry = {
@@ -78,8 +79,8 @@ export function appendAuditEventDedup(paths: ZigrixPaths, event: TaskAuditEvent)
   return { event, appended: true, diagnostics: current.diagnostics };
 }
 
-export function buildFreshTaskIndex(paths: ZigrixPaths): TaskIndex {
-  const tasks = scanV2Metadata(paths).map((snapshot): TaskIndexEntry => ({
+export function buildFreshTaskIndex(paths: ZigrixPaths, scanPolicy: TaskIndexScanPolicy = {}): TaskIndex {
+  const tasks = scanV2Metadata(paths, scanPolicy).map((snapshot): TaskIndexEntry => ({
     taskId: snapshot.taskId, schemaVersion: 2, revision: snapshot.revision, title: snapshot.title, status: snapshot.status,
     updatedAt: snapshot.updatedAt,
   }));
@@ -87,7 +88,7 @@ export function buildFreshTaskIndex(paths: ZigrixPaths): TaskIndex {
 }
 
 export function rebuildTaskIndex(paths: ZigrixPaths): TaskIndex {
-  const index = buildFreshTaskIndex(paths); fs.mkdirSync(path.dirname(paths.indexFile), { recursive: true });
+  const index = buildFreshTaskIndex(paths, { maximumBytes: null, maximumCandidates: null }); fs.mkdirSync(path.dirname(paths.indexFile), { recursive: true });
   const temp = `${paths.indexFile}.${process.pid}.${crypto.randomUUID()}.tmp`; const fd = fs.openSync(temp, 'wx', 0o600);
   try { fs.writeFileSync(fd, `${JSON.stringify(index, null, 2)}\n`); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
   fs.renameSync(temp, paths.indexFile); fsyncDirectory(path.dirname(paths.indexFile)); return index;
