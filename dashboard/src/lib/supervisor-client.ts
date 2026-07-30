@@ -11,6 +11,22 @@ export type NativeRoomSteerRequest =
   | { roomId: string; taskId: string; leaseEpoch: number; action: 'resend'; steerId: string; actor: string };
 
 export type NativeRoomSteerResult = { projection: RoomProjectionData };
+export type NativeRoomListRow = {
+  roomId: string;
+  taskId: string | null;
+  leaseEpoch: number | null;
+  eventCount: number;
+  steerCount: number;
+  taskStatus: string;
+  worktree: { path: string; branch: string; baseSha: string } | null;
+  sessions: Array<{ recipient: string; provider: 'codex' | 'claude'; state: 'QUEUED' | 'RUNNING' | 'BLOCKED' | 'COMPLETED' }>;
+  blocked: { reason: 'provider_auth' | 'provider_quota'; stage: string; provider: 'codex' | 'claude' } | null;
+  lastPhase: string | null;
+  lastEventAt: string | null;
+  diagnostic?: 'manifest_invalid' | 'room_read_failed';
+};
+
+export type NativeRoomListResult = { generatedAt: string; rows: NativeRoomListRow[]; truncated: boolean };
 
 const IPC_TIMEOUT_MS = 5_000;
 const MAX_FRAME_BYTES = 1024 * 1024;
@@ -159,20 +175,17 @@ export const supervisorClient = {
   projectRoom(input: { roomId: string }): Promise<RoomProjectionData> {
     return callAuthenticatedSupervisor('room.project', input) as Promise<RoomProjectionData>;
   },
-  listRooms(input: { taskId: string }): Promise<Array<{
-    roomId: string;
-    taskId: string;
-    leaseEpoch: number;
-    eventCount: number;
-    steerCount: number;
-  }>> {
-    return callAuthenticatedSupervisor('room.list', input) as Promise<Array<{
-      roomId: string;
-      taskId: string;
-      leaseEpoch: number;
-      eventCount: number;
-      steerCount: number;
-    }>>;
+  async listRoomsSummary(input: { taskId?: string; limit?: number } = {}): Promise<NativeRoomListResult> {
+    const result = await callAuthenticatedSupervisor('room.list', input);
+    if (!isRecord(result) ||
+        Object.keys(result).some((key) => !['generatedAt', 'rows', 'truncated'].includes(key)) ||
+        typeof result.generatedAt !== 'string' || !Array.isArray(result.rows) || typeof result.truncated !== 'boolean') {
+      throw new SupervisorClientError('protocol', 'Native supervisor room.list response is invalid');
+    }
+    return result as NativeRoomListResult;
+  },
+  async listRooms(input: { taskId: string }): Promise<NativeRoomListRow[]> {
+    return (await this.listRoomsSummary(input)).rows;
   },
 
   steerRoom(input: NativeRoomSteerRequest): Promise<NativeRoomSteerResult> {

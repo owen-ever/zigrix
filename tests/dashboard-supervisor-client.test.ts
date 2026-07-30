@@ -73,13 +73,15 @@ describe('dashboard supervisor client', () => {
   it('authenticates and sends room list IPC requests on a second connection', async () => {
     const token = 'c'.repeat(64);
     const rooms = [{ roomId: 'room-1', taskId: 'task-1', leaseEpoch: 1, eventCount: 2, steerCount: 3 }];
+    const summary = { generatedAt: '2026-07-30T00:00:00.000Z', rows: rooms, truncated: false };
     const server = await startServer((request) => request.method === 'hello'
       ? { id: request.id, ok: true, result: { nonce: request.params.nonce, proof: proof(token, request.params.nonce) } }
-      : { id: request.id, ok: true, result: rooms });
+      : { id: request.id, ok: true, result: summary });
     configure(server.socketPath, token);
 
     await expect(supervisorClient.listRooms({ taskId: 'task-1' })).resolves.toEqual(rooms);
-    expect(server.requests).toHaveLength(2);
+    await expect(supervisorClient.listRoomsSummary({ taskId: 'task-1' })).resolves.toEqual(summary);
+    expect(server.requests).toHaveLength(4);
     expect(server.requests[0]).toMatchObject({ method: 'hello', token: '' });
     expect(server.requests[1]).toMatchObject({ method: 'room.list', token, params: { taskId: 'task-1' } });
   });

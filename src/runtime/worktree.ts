@@ -12,6 +12,22 @@ const LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4));
 export type RepositoryDetails = RoomRepository;
 export type RoomWorktreeHandoff = { repo: RoomRepository; base: RoomBase; worktree: RoomWorktree };
 export type WorktreeOrphan = { kind: 'orphan_manifest' | 'orphan_worktree'; path: string; roomId?: string };
+export class BaseRefResolutionError extends Error {
+  readonly code = 'base_ref_unresolvable';
+
+  constructor(readonly ref: string) {
+    super(`Base ref does not resolve to a commit: ${ref}`);
+    this.name = 'BaseRefResolutionError';
+  }
+}
+
+function resolveBaseRef(repoPath: string, ref: string): string {
+  try {
+    return git(repoPath, ['rev-parse', '--verify', `${ref}^{commit}`]);
+  } catch {
+    throw new BaseRefResolutionError(ref);
+  }
+}
 
 function git(cwd: string, args: string[]): string {
   try {
@@ -96,6 +112,7 @@ export type CreateRoomWorktreeInput = {
   taskId: string;
   roomId: string;
   baseRef?: string;
+  defaultBaseRef?: string;
   worktreePath?: string;
   createdAt?: string;
 };
@@ -103,10 +120,10 @@ export type CreateRoomWorktreeInput = {
 /** Creates (or verifies) the sole room worktree, pinned to an immutable base commit. */
 export function createRoomWorktree(input: CreateRoomWorktreeInput): RoomWorktreeHandoff {
   const repo = repositoryDetails(input.repoPath);
-  const repoRoot = primaryWorktreeRoot(input.repoPath);
   const branch = roomBranch(input.taskId, input.roomId);
-  const baseRef = input.baseRef ?? 'HEAD';
-  const base: RoomBase = { sha: git(input.repoPath, ['rev-parse', '--verify', `${baseRef}^{commit}`]), ...(input.baseRef ? { ref: input.baseRef } : {}) };
+  const baseRef = input.baseRef ?? input.defaultBaseRef ?? 'HEAD';
+  const base: RoomBase = { sha: resolveBaseRef(input.repoPath, baseRef), ref: baseRef };
+  const repoRoot = primaryWorktreeRoot(input.repoPath);
   const worktreePath = path.resolve(input.worktreePath ?? defaultWorktreePath(repoRoot, repo, input.taskId, input.roomId));
   if (input.worktreePath !== undefined && explicitWorktreePathIsUnsafe(worktreePath, repoRoot)) {
     throw new Error(`Explicit worktree path must be outside existing checkouts: ${worktreePath}`);

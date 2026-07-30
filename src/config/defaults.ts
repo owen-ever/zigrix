@@ -42,6 +42,7 @@ export function buildDefaultConfig(baseDir = resolveCanonicalConfigHome()) {
     workspace: {
       projectsBaseDir: resolveDefaultWorkspaceDir(baseDir),
     },
+    repositories: {},
     agents: {
       registry: {},
       orchestration: {

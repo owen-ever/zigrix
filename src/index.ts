@@ -544,11 +544,11 @@ program
   .command('doctor')
   .description('Inspect environment, config, and runtime readiness')
   .option('--json')
-  .action((options) => {
+  .action(async (options) => {
     let payload: Record<string, unknown>;
     try {
       const loaded = loadRuntime();
-      payload = gatherDoctor(loaded, loaded.paths);
+      payload = await gatherDoctor(loaded, loaded.paths);
     } catch (error) {
       payload = gatherDoctorFailure(error);
     }
@@ -1925,6 +1925,36 @@ runtime
     const events = readRoomEvents(loadRuntime().paths.baseDir, options.roomId);
     if (options.json) printValue(events, true);
     else for (const event of events) console.log(`[${event.seq}] ${event.timestamp} ${event.phase} ${JSON.stringify(event.payload)}`);
+  });
+
+runtime
+  .command('rooms')
+  .description('Summarize rooms, their worktrees, sessions and block state')
+  .option('--task-id <taskId>', 'restrict the summary to one task')
+  .option('--limit <n>', 'maximum rows to return', '200')
+  .option('--json')
+  .action(async (options) => {
+    const loaded = loadRuntime();
+    const supervisor = await startOrAttachSupervisor(loaded.paths);
+    try {
+      const limit = parseIntegerOption(options.limit, '--limit', 1, 1000);
+      const summary = await supervisor.listRooms({
+        ...(options.taskId === undefined ? {} : { taskId: options.taskId }),
+        limit,
+      });
+      if (options.json) {
+        writeHighLevelResult(summary as unknown as Record<string, unknown>);
+        return;
+      }
+      for (const row of summary.rows) {
+        const worktree = row.worktree ? `${row.worktree.branch} @ ${row.worktree.baseSha.slice(0, 12)}` : '-';
+        const blocked = row.blocked ? ` BLOCKED(${row.blocked.reason} at ${row.blocked.stage})` : '';
+        console.log(`${row.roomId}\t${row.taskId}\t${row.taskStatus}\tlease=${row.leaseEpoch}\tsessions=${row.sessions.length}\t${worktree}${blocked}`);
+      }
+      if (summary.truncated) process.stderr.write(`truncated at ${limit} rows\n`);
+    } finally {
+      await supervisor.close();
+    }
   });
 // ─── run / inspect ──────────────────────────────────────────────────────────
 

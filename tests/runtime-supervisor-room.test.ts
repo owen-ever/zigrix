@@ -77,11 +77,14 @@ describe('native gateway supervisor room IPC', () => {
     await supervisor.steerRoom({ roomId: 'room-a', taskId: 'TASK-ROOM', leaseEpoch: 1, action: 'interrupt', recipient: 'codex:worker-a', idempotencyKey: 'consumed', payload: {}, actor: 'runner' });
     const journal = readSteerJournal(paths.baseDir, 'room-a');
     expect(journal.filter((event) => event.phase === 'consumed')).toHaveLength(1);
-    expect(await callSupervisorIpc(supervisor.socketPath, fs.readFileSync(supervisor.tokenPath, 'utf8').trim(), 'room.list', { taskId: 'TASK-ROOM' })).toEqual([
-      { roomId: 'room-a', taskId: 'TASK-ROOM', leaseEpoch: 1, eventCount: 1, steerCount: 4 },
-      { roomId: 'room-b', taskId: 'TASK-ROOM', leaseEpoch: 1, eventCount: 1, steerCount: 0 },
-    ]);
-    expect(await callSupervisorIpc(supervisor.socketPath, fs.readFileSync(supervisor.tokenPath, 'utf8').trim(), 'room.list', { taskId: 'missing' })).toEqual([]);
+    await expect(callSupervisorIpc(supervisor.socketPath, fs.readFileSync(supervisor.tokenPath, 'utf8').trim(), 'room.list', { taskId: 'TASK-ROOM' })).resolves.toMatchObject({
+      rows: [
+        { roomId: 'room-a', taskId: 'TASK-ROOM', leaseEpoch: 1, eventCount: 1, steerCount: 4, taskStatus: 'UNKNOWN' },
+        { roomId: 'room-b', taskId: 'TASK-ROOM', leaseEpoch: 1, eventCount: 1, steerCount: 0, taskStatus: 'UNKNOWN' },
+      ],
+      truncated: false,
+    });
+    await expect(callSupervisorIpc(supervisor.socketPath, fs.readFileSync(supervisor.tokenPath, 'utf8').trim(), 'room.list', { taskId: 'missing' })).resolves.toMatchObject({ rows: [], truncated: false });
     await expect(supervisor.steerRoom({ roomId: 'room-a', taskId: 'TASK-ROOM', leaseEpoch: 1, action: 'interrupt', recipient: 'claude:absent', idempotencyKey: 'no-provider', payload: {}, actor: 'runner' })).rejects.toMatchObject({ code: 'capability_unsupported' });
     await supervisor.close();
   });

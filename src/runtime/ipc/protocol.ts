@@ -18,6 +18,32 @@ export type SupervisorIpcRequest = { id: string; token: string; method: Supervis
 export type SupervisorIpcSuccess = { id: string; ok: true; result: unknown };
 export type SupervisorIpcFailure = { id: string; ok: false; error: { code: 'unauthorized' | 'invalid_request' | 'not_found' | 'capability_unsupported' | 'internal' | 'timeout' | 'protocol'; message: string } };
 export type SupervisorIpcResponse = SupervisorIpcSuccess | SupervisorIpcFailure;
+export type RoomListSession = {
+  recipient: string;
+  provider: 'codex' | 'claude';
+  state: 'QUEUED' | 'RUNNING' | 'BLOCKED' | 'COMPLETED';
+};
+
+export type RoomListRow = {
+  roomId: string;
+  taskId: string | null;
+  leaseEpoch: number | null;
+  eventCount: number;
+  steerCount: number;
+  taskStatus: string;
+  worktree: { path: string; branch: string; baseSha: string } | null;
+  sessions: RoomListSession[];
+  blocked: { reason: 'provider_auth' | 'provider_quota'; stage: string; provider: 'codex' | 'claude' } | null;
+  lastPhase: string | null;
+  lastEventAt: string | null;
+  diagnostic?: 'manifest_invalid' | 'room_read_failed';
+};
+
+export type RoomListResult = {
+  generatedAt: string;
+  rows: RoomListRow[];
+  truncated: boolean;
+};
 
 const IPC_ERROR_CODES: readonly SupervisorIpcFailure['error']['code'][] = [
   'unauthorized', 'invalid_request', 'not_found', 'capability_unsupported', 'internal', 'timeout', 'protocol',

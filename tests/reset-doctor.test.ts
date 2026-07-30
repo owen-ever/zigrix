@@ -37,7 +37,7 @@ function nativeConfig(baseDir: string) {
 }
 
 describe('doctor and reset flows', () => {
-  it('reports native provider registry and supervisor prerequisites for initialized state', () => {
+  it('reports static readiness and a failed live probe for initialized state', async () => {
     const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'zigrix-doctor-'));
     const originalHome = process.env.HOME;
     process.env.HOME = tmpBase;
@@ -49,13 +49,15 @@ describe('doctor and reset flows', () => {
       fs.writeFileSync(path.join(configHome, 'rules', 'native.md'), '# native\n');
 
       const loaded = loadConfig();
-      const payload = gatherDoctor(loaded, resolvePaths(loaded.config));
+      const payload = await gatherDoctor(loaded, resolvePaths(loaded.config));
 
-      expect((payload.summary as { ready: boolean }).ready).toBe(true);
+      expect(payload.ok).toBe(false);
       expect(payload).toMatchObject({
         providerRegistry: { configured: 2, runtimes: ['claude', 'codex'], supportedRuntimes: ['codex', 'claude'], ready: true },
         supervisor: { id: 'orch-native', eligible: true, presentInRegistry: true },
       });
+      expect(payload.static.every((check) => check.status !== 'fail')).toBe(true);
+      expect(payload.live.some((check) => check.status === 'fail')).toBe(true);
     } finally {
       if (originalHome === undefined) delete process.env.HOME;
       else process.env.HOME = originalHome;
@@ -63,7 +65,7 @@ describe('doctor and reset flows', () => {
     }
   });
 
-  it('surfaces required-role coverage gaps without failing native readiness', () => {
+  it('keeps static readiness independent from provider coverage warnings', async () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'zigrix-doctor-coverage-'));
     const configHome = path.join(tmpRoot, '.zigrix');
     fs.mkdirSync(configHome, { recursive: true });
@@ -73,10 +75,10 @@ describe('doctor and reset flows', () => {
     process.env.HOME = tmpRoot;
     try {
       const loaded = loadConfig();
-      const payload = gatherDoctor(loaded, resolvePaths(loaded.config));
+      const payload = await gatherDoctor(loaded, resolvePaths(loaded.config));
       const warnings = (payload.summary as { warnings: string[] }).warnings.join(' ');
 
-      expect((payload.summary as { ready: boolean }).ready).toBe(true);
+      expect(payload.static.every((check) => check.status !== 'fail')).toBe(true);
       expect(warnings).toContain("scale 'risky' has no eligible agents for required roles: security");
       expect(warnings).toContain("scale 'large' has no eligible agents for required roles: security, system");
     } finally {

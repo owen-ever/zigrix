@@ -5,6 +5,30 @@ import { z } from 'zod';
 import { STANDARD_AGENT_ROLES, normalizeAgentRole } from '../agents/roles.js';
 
 const pathSchema = z.string().min(1);
+const gitRefSchema = z
+  .string()
+  .min(1)
+  .max(255)
+  .superRefine((value, ctx) => {
+    if (
+      value === '@' ||
+      value.startsWith('.') ||
+      value.endsWith('.') ||
+      value.startsWith('/') ||
+      value.endsWith('/') ||
+      value.includes('..') ||
+      value.includes('@{') ||
+      value.includes('//') ||
+      /[ ~^:?*[\\]/.test(value) ||
+      [...value].some((character) => {
+        const code = character.codePointAt(0) ?? 0;
+        return code <= 0x1f || code === 0x7f;
+      }) ||
+      value.split('/').some((component) => component.endsWith('.lock'))
+    ) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'must be a valid Git ref' });
+    }
+  });
 
 export const STANDARD_SCALES = ['simple', 'normal', 'risky', 'large'] as const;
 
@@ -181,6 +205,12 @@ export const zigrixConfigSchema = z.object({
         });
       }
     }),
+  repositories: z.record(
+    z.string().regex(/^[a-f0-9]{64}$/i, 'repository identity must be a SHA-256 hex digest'),
+    z.object({
+      defaultBaseRef: gitRefSchema.optional(),
+    }).strict(),
+  ),
   rules: z.object({
     scales: z
       .record(
@@ -269,6 +299,19 @@ export const zigrixConfigJsonSchema = {
       type: 'object',
       properties: {
         projectsBaseDir: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+    repositories: {
+      type: 'object',
+      patternProperties: {
+        '^[a-fA-F0-9]{64}$': {
+          type: 'object',
+          properties: {
+            defaultBaseRef: { type: 'string', minLength: 1, maxLength: 255 },
+          },
+          additionalProperties: false,
+        },
       },
       additionalProperties: false,
     },

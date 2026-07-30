@@ -24,6 +24,7 @@ import {
 } from './steer/dispatcher.js';
 import { readSteerJournal } from './steer/journal.js';
 import { reconcileSteerJournal } from './steer/reconcile.js';
+import type { RoomListResult, RoomListRow, RoomListSession } from './ipc/protocol.js';
 
 const TOKEN_BYTES = 32;
 export const DEFAULT_PER_ROOM_SESSIONS = 4;
@@ -103,10 +104,18 @@ export type NativeGatewaySupervisor = {
   readonly scheduler: RoomScheduler | undefined;
   runGoldenPath(options: Omit<CodexGoldenPathOptions, 'adapterFactory'>): Promise<CodexGoldenPathResult>;
   projectRoom(input: { roomId: string }): Promise<RoomProjection>;
+  listRooms(input: { taskId?: string; limit?: number }): Promise<RoomListResult>;
   steerRoom(input: RoomSteerRequest): Promise<RoomSteerResult>;
   markSteerConsumed(input: { roomId: string; steerId: string; leaseEpoch: number; actor: string }): void;
   close(): Promise<void>;
 };
+type SupervisorProbe = {
+  reachable: boolean;
+  attached: boolean;
+  capabilities: readonly ['ping'] | [];
+  reason?: 'unreachable' | 'unauthorized' | 'unhealthy';
+};
+
 
 
 function commandId(operation: string, taskId: string, _revision: number, payload: unknown): string {
@@ -212,9 +221,100 @@ function parseRoomProject(value: unknown): { roomId: string } {
   return { roomId: roomText(record, 'roomId') };
 }
 
-function parseRoomList(value: unknown): { taskId: string } {
-  const record = roomRecord(value, ['taskId']);
-  return { taskId: roomText(record, 'taskId') };
+function parseRoomList(value: unknown): { taskId?: string; limit: number } {
+  const record = value === undefined ? {} : roomRecord(value, ['taskId', 'limit']);
+  if (record.taskId !== undefined && (typeof record.taskId !== 'string' || record.taskId.length === 0 || record.taskId.length > 512)) {
+    throw roomError('invalid_request', 'Room IPC taskId is invalid');
+  }
+  if (record.limit !== undefined && (!Number.isSafeInteger(record.limit) || Number(record.limit) < 1 || Number(record.limit) > 1_000)) {
+    throw roomError('invalid_request', 'Room IPC limit is invalid');
+  }
+  return {
+    ...(record.taskId === undefined ? {} : { taskId: record.taskId as string }),
+    limit: record.limit === undefined ? 200 : Number(record.limit),
+  };
+}
+function roomListDiagnostic(roomId: string, diagnostic: 'manifest_invalid' | 'room_read_failed'): RoomListRow {
+  return {
+    roomId,
+    taskId: null,
+    leaseEpoch: null,
+    eventCount: 0,
+    steerCount: 0,
+    taskStatus: 'UNKNOWN',
+    worktree: null,
+    sessions: [],
+    blocked: null,
+    lastPhase: null,
+    lastEventAt: null,
+    diagnostic,
+  };
+}
+
+function roomListSessions(sessions: RoomSessionRegistry, scheduler: RoomScheduler, roomId: string): RoomListSession[] {
+  const active: RoomListSession[] = [];
+  for (const recipient of sessions.recipients(roomId)) {
+    const provider = recipient.split(':', 1)[0];
+    if (provider !== 'codex' && provider !== 'claude') continue;
+    active.push({ recipient, provider, state: 'RUNNING' });
+  }
+  const scheduled: RoomListSession[] = [];
+  for (const session of scheduler.list(roomId)) {
+    if (session.provider !== 'codex' && session.provider !== 'claude') continue;
+    if (active.some((registered) => registered.recipient === session.id)) continue;
+    scheduled.push({ recipient: session.id, provider: session.provider, state: session.state });
+  }
+  return [...active, ...scheduled].sort((left, right) => left.recipient.localeCompare(right.recipient));
+}
+
+function roomListRow(paths: ZigrixPaths, sessions: RoomSessionRegistry, scheduler: RoomScheduler, manifest: RoomManifest): RoomListRow {
+  const events = readRoomEvents(paths.baseDir, manifest.roomId);
+  const latest = events.at(-1);
+  const latestBlocked = [...events].reverse().find((event) => event.phase === 'ROOM_BLOCKED');
+  const reason = latestBlocked?.payload.reason;
+  const provider = latestBlocked?.payload.provider;
+  const stage = latestBlocked?.payload.stage;
+  const worktree = manifest.worktree;
+  const currentWorktree = worktree && typeof worktree === 'object' &&
+    typeof worktree.path === 'string' && typeof worktree.branch === 'string' &&
+    manifest.base?.sha
+    ? { path: worktree.path, branch: worktree.branch, baseSha: manifest.base.sha }
+    : null;
+  return {
+    roomId: manifest.roomId,
+    taskId: manifest.taskId,
+    leaseEpoch: manifest.leaseEpoch,
+    eventCount: events.length,
+    steerCount: readSteerJournal(paths.baseDir, manifest.roomId).length,
+    taskStatus: readTaskMetadata(paths, manifest.taskId)?.status ?? 'UNKNOWN',
+    worktree: currentWorktree,
+    sessions: roomListSessions(sessions, scheduler, manifest.roomId),
+    blocked: (reason === 'provider_auth' || reason === 'provider_quota') &&
+      (provider === 'codex' || provider === 'claude') && typeof stage === 'string'
+      ? { reason, stage, provider }
+      : null,
+    lastPhase: latest?.phase ?? null,
+    lastEventAt: latest?.timestamp ?? null,
+  };
+}
+
+function listRooms(paths: ZigrixPaths, sessions: RoomSessionRegistry, scheduler: RoomScheduler, input: ReturnType<typeof parseRoomList>): RoomListResult {
+  const roomsDir = path.join(paths.baseDir, 'rooms');
+  if (!fs.existsSync(roomsDir)) return { generatedAt: new Date().toISOString(), rows: [], truncated: false };
+  const rows = fs.readdirSync(roomsDir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && !entry.isSymbolicLink())
+    .flatMap((entry): RoomListRow[] => {
+      try {
+        const manifest = readRoomManifest(paths.baseDir, entry.name);
+        if (!manifest) return input.taskId === undefined ? [roomListDiagnostic(entry.name, 'manifest_invalid')] : [];
+        if (input.taskId !== undefined && manifest.taskId !== input.taskId) return [];
+        return [roomListRow(paths, sessions, scheduler, manifest)];
+      } catch {
+        return input.taskId === undefined ? [roomListDiagnostic(entry.name, 'manifest_invalid')] : [];
+      }
+    })
+    .sort((left, right) => left.roomId.localeCompare(right.roomId));
+  return { generatedAt: new Date().toISOString(), rows: rows.slice(0, input.limit), truncated: rows.length > input.limit };
 }
 
 function parseRoomSteer(value: unknown): RoomSteerRequest {
@@ -579,6 +679,9 @@ async function attachIfRunning(socketPath: string, tokenPath: string, token: str
       projectRoom(input) {
         return callSupervisorIpc(socketPath, token, 'room.project', input) as Promise<RoomProjection>;
       },
+      listRooms(input) {
+        return callSupervisorIpc(socketPath, token, 'room.list', input) as Promise<RoomListResult>;
+      },
       steerRoom(input) {
         return callSupervisorIpc(socketPath, token, 'room.steer', input) as Promise<RoomSteerResult>;
       },
@@ -593,6 +696,39 @@ async function attachIfRunning(socketPath: string, tokenPath: string, token: str
       throw new SupervisorStartupError('Supervisor token mismatch');
     }
     throw new SupervisorStartupError(`Supervisor endpoint is live but unhealthy: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+/**
+ * Authenticates to an already-running supervisor without creating runtime state
+ * or participating in leader election.
+ */
+export async function probeSupervisor(paths: ZigrixPaths, timeoutMs = 500): Promise<SupervisorProbe> {
+  const runtimeDir = path.join(paths.baseDir, 'runtime');
+  const directSocketPath = path.join(runtimeDir, 'supervisor.sock');
+  const socketPath = Buffer.byteLength(directSocketPath, 'utf8') <= SAFE_UNIX_SOCKET_PATH_BYTES
+    ? directSocketPath
+    : path.join('/tmp', `zigrix-supervisor-${typeof process.getuid === 'function' ? process.getuid() : 0}`, `${crypto.createHash('sha256').update(path.resolve(paths.baseDir)).digest('hex').slice(0, 32)}.supervisor.sock`);
+  const tokenPath = path.join(runtimeDir, 'supervisor.token');
+  if (!fs.existsSync(socketPath) || !fs.existsSync(tokenPath)) {
+    return { reachable: false, attached: false, capabilities: [], reason: 'unreachable' };
+  }
+
+  try {
+    const attached = await Promise.race([
+      attachIfRunning(socketPath, tokenPath, readToken(tokenPath)),
+      new Promise<undefined>((resolve) => setTimeout(resolve, timeoutMs)),
+    ]);
+    return attached
+      ? { reachable: true, attached: true, capabilities: ['ping'] }
+      : { reachable: false, attached: false, capabilities: [], reason: 'unreachable' };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : '';
+    return {
+      reachable: false,
+      attached: false,
+      capabilities: [],
+      reason: message === 'Supervisor token mismatch' ? 'unauthorized' : 'unhealthy',
+    };
   }
 }
 
@@ -671,23 +807,7 @@ export async function startOrAttachSupervisor(paths: ZigrixPaths): Promise<Nativ
         if (!projection) throw roomError('not_found', 'Room not found');
         return projection;
       }
-      if (method === 'room.list') {
-        const input = parseRoomList(params);
-        const roomsDir = path.join(paths.baseDir, 'rooms');
-        if (!fs.existsSync(roomsDir)) return [];
-        return fs.readdirSync(roomsDir, { withFileTypes: true })
-          .filter((entry) => entry.isDirectory() && !entry.isSymbolicLink())
-          .map((entry) => readRoomManifest(paths.baseDir, entry.name))
-          .filter((manifest): manifest is RoomManifest => manifest?.taskId === input.taskId)
-          .map((manifest) => ({
-            roomId: manifest.roomId,
-            taskId: manifest.taskId,
-            leaseEpoch: manifest.leaseEpoch,
-            eventCount: readRoomEvents(paths.baseDir, manifest.roomId).length,
-            steerCount: readSteerJournal(paths.baseDir, manifest.roomId).length,
-          }))
-          .sort((left, right) => left.roomId.localeCompare(right.roomId));
-      }
+      if (method === 'room.list') return listRooms(paths, sessions, scheduler, parseRoomList(params));
       if (method === 'room.steer') return steerRoom(paths.baseDir, sessions, parseRoomSteer(params));
       if (method === 'room.adopt') {
         if (!params || typeof params !== 'object' || Array.isArray(params) ||
@@ -717,6 +837,9 @@ export async function startOrAttachSupervisor(paths: ZigrixPaths): Promise<Nativ
         try { assertRoomId(input.roomId); } catch { return Promise.reject(roomError('not_found', 'Room not found')); }
         const projection = projectRoom(paths.baseDir, input.roomId);
         return projection ? Promise.resolve(projection) : Promise.reject(roomError('not_found', 'Room not found'));
+      },
+      listRooms(input) {
+        return Promise.resolve(listRooms(paths, sessions, scheduler, parseRoomList(input)));
       },
       steerRoom(input) {
         return steerRoom(paths.baseDir, sessions, input);

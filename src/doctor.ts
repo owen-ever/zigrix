@@ -6,11 +6,33 @@ import { resolveCanonicalConfigHome, resolveCanonicalConfigPath } from './config
 import type { LoadedConfig } from './config/load.js';
 import { STANDARD_SCALES, type ZigrixConfig } from './config/schema.js';
 import type { ZigrixPaths } from './state/paths.js';
+import { probeSupervisor } from './runtime/supervisor.js';
+import { readRoomManifest } from './runtime/rooms/manifest.js';
+import { buildFreshTaskIndex, readAudit, type TaskIndex } from './state/task-audit.js';
+
 
 const BASELINE_REQUIRED_ROLES: StandardAgentRole[] = ['orchestrator', 'qa'];
 const STABLE_SHELL_PATHS = ['/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin'];
 
 type ScaleCoverage = { requiredRoles: string[]; eligibleByRole: Record<string, string[]>; missingEligibleRoles: string[] };
+export type ReadinessCheck = {
+  id: string;
+  status: 'ok' | 'warn' | 'fail';
+  observedAt: string;
+  latencyMs?: number;
+  reason?: string;
+};
+
+export type ReadinessReport = {
+  ok: boolean;
+  static: ReadinessCheck[];
+  live: ReadinessCheck[];
+  graph: ReadinessCheck[];
+};
+
+const GRAPH_MAX_ROOMS = 100;
+const GRAPH_MAX_FILE_BYTES = 1_048_576;
+
 
 function existsWritable(targetPath: string): boolean {
   try {
@@ -81,7 +103,116 @@ function buildBasePayload(params: { configPath: string; baseDir: string }) {
   };
 }
 
-export function gatherDoctor(loaded: LoadedConfig, paths: ZigrixPaths): Record<string, unknown> {
+function readinessCheck(
+  id: string,
+  status: ReadinessCheck['status'],
+  reason?: string,
+  latencyMs?: number,
+): ReadinessCheck {
+  return {
+    id,
+    status,
+    observedAt: new Date().toISOString(),
+    ...(latencyMs === undefined ? {} : { latencyMs }),
+    ...(reason === undefined ? {} : { reason }),
+  };
+}
+
+function staticReadiness(payload: {
+  node: { ok: boolean };
+  files: { configExists: boolean; baseDirExists: boolean };
+  writeAccess: { baseDir: boolean };
+  rules: { count: number };
+  providerRegistry: { ready: boolean };
+  configConsistency: { ok: boolean };
+}): ReadinessCheck[] {
+  return [
+    readinessCheck('node', payload.node.ok ? 'ok' : 'fail', payload.node.ok ? undefined : 'Node.js 22+ is required.'),
+    readinessCheck('config', payload.files.configExists && payload.configConsistency.ok ? 'ok' : 'fail', payload.files.configExists ? 'Configuration is inconsistent.' : 'Configuration file is missing.'),
+    readinessCheck('paths', payload.files.baseDirExists && payload.writeAccess.baseDir ? 'ok' : 'fail', payload.files.baseDirExists ? 'Base directory is not writable.' : 'Base directory is missing.'),
+    readinessCheck('rules', payload.rules.count > 0 ? 'ok' : 'warn', payload.rules.count > 0 ? undefined : 'No rule files found.'),
+    readinessCheck('provider-registry', payload.providerRegistry.ready ? 'ok' : 'warn', payload.providerRegistry.ready ? undefined : 'No providers are configured.'),
+  ];
+}
+
+function liveReadiness(probe: { reachable: boolean; attached: boolean; capabilities: readonly string[] }, latencyMs: number): ReadinessCheck[] {
+  const status = probe.reachable ? 'ok' : 'fail';
+  const reason = probe.reachable ? undefined : 'Supervisor is unreachable.';
+  return [
+    readinessCheck('supervisor-probe', status, reason, latencyMs),
+    readinessCheck('supervisor-attachment', probe.attached ? 'ok' : 'fail', probe.attached ? undefined : 'No supervisor attachment was established.', latencyMs),
+    readinessCheck('supervisor-ipc-capabilities', probe.capabilities.includes('ping') ? 'ok' : 'fail', probe.capabilities.includes('ping') ? undefined : 'Supervisor ping capability is unavailable.', latencyMs),
+  ];
+}
+
+function graphReadiness(paths: ZigrixPaths): ReadinessCheck[] {
+  const checks: ReadinessCheck[] = [];
+  const indexStart = Date.now();
+  let persistedIndex: TaskIndex | undefined;
+  if (!fs.existsSync(paths.indexFile)) {
+    checks.push(readinessCheck('task-index', 'warn', 'Task index is absent.', Date.now() - indexStart));
+  } else {
+    try {
+      if (fs.statSync(paths.indexFile).size > GRAPH_MAX_FILE_BYTES) throw new Error('too_large');
+      const value = JSON.parse(fs.readFileSync(paths.indexFile, 'utf8')) as Partial<TaskIndex>;
+      if (value.schemaVersion !== 2 || !Array.isArray(value.tasks)) throw new Error('invalid');
+      persistedIndex = value as TaskIndex;
+      checks.push(readinessCheck('task-index', 'ok', undefined, Date.now() - indexStart));
+    } catch {
+      checks.push(readinessCheck('task-index', 'fail', 'Task index is invalid.', Date.now() - indexStart));
+    }
+  }
+
+  const manifestsStart = Date.now();
+  try {
+    const roomsDir = path.join(paths.baseDir, 'rooms');
+    if (fs.existsSync(roomsDir)) {
+      const roomsStat = fs.lstatSync(roomsDir);
+      if (!roomsStat.isDirectory() || roomsStat.isSymbolicLink()) throw new Error('unsafe');
+      const rooms = fs.readdirSync(roomsDir, { withFileTypes: true }).filter((entry) => entry.isDirectory());
+      if (rooms.length > GRAPH_MAX_ROOMS) {
+        checks.push(readinessCheck('room-manifests', 'warn', 'Room manifest check was bounded.', Date.now() - manifestsStart));
+      } else {
+        for (const room of rooms) {
+          if (!readRoomManifest(paths.baseDir, room.name)) throw new Error('missing');
+        }
+        checks.push(readinessCheck('room-manifests', 'ok', undefined, Date.now() - manifestsStart));
+      }
+    } else {
+      checks.push(readinessCheck('room-manifests', 'ok', undefined, Date.now() - manifestsStart));
+    }
+  } catch {
+    checks.push(readinessCheck('room-manifests', 'fail', 'A room manifest is invalid.', Date.now() - manifestsStart));
+  }
+
+  const eventsStart = Date.now();
+  try {
+    if (!fs.existsSync(paths.eventsFile)) {
+      checks.push(readinessCheck('event-log', 'warn', 'Event log is absent.', Date.now() - eventsStart));
+    } else if (fs.statSync(paths.eventsFile).size > GRAPH_MAX_FILE_BYTES) {
+      checks.push(readinessCheck('event-log', 'warn', 'Event log check was bounded.', Date.now() - eventsStart));
+    } else {
+      readAudit(paths);
+      checks.push(readinessCheck('event-log', 'ok', undefined, Date.now() - eventsStart));
+    }
+  } catch {
+    checks.push(readinessCheck('event-log', 'fail', 'Event log is invalid.', Date.now() - eventsStart));
+  }
+
+  const projectionStart = Date.now();
+  try {
+    const freshIndex = buildFreshTaskIndex(paths);
+    const stale = persistedIndex !== undefined && JSON.stringify(
+      persistedIndex.tasks.map((task) => [task.taskId, task.revision, task.status]).sort(),
+    ) !== JSON.stringify(freshIndex.tasks.map((task) => [task.taskId, task.revision, task.status]).sort());
+    checks.push(readinessCheck('projection-integrity', stale ? 'warn' : 'ok', stale ? 'Task index is stale.' : undefined, Date.now() - projectionStart));
+  } catch {
+    checks.push(readinessCheck('projection-integrity', 'fail', 'Task projection is invalid.', Date.now() - projectionStart));
+  }
+  return checks;
+}
+
+export async function gatherDoctor(loaded: LoadedConfig, paths: ZigrixPaths): Promise<Record<string, unknown> & ReadinessReport> {
   const base = buildBasePayload({ configPath: loaded.configPath, baseDir: loaded.baseDir });
   const ruleFiles = fs.existsSync(paths.rulesDir) ? fs.readdirSync(paths.rulesDir).filter((file) => file.endsWith('.md')).sort() : [];
   const config = loaded.config as ZigrixConfig;
@@ -108,7 +239,13 @@ export function gatherDoctor(loaded: LoadedConfig, paths: ZigrixPaths): Record<s
   if (payload.rules.count === 0) warnings.push('No rule files found. Seed bundled defaults with `zigrix onboard` or `zigrix configure --section rules`.');
   if (!payload.pathReach.zigrixInNonLoginPath) warnings.push('zigrix is not reachable from the stable non-login shell PATH. Run `zigrix onboard`.');
   warnings.push(...configConsistency.issues.map((issue) => `Config issue: ${issue}`), ...configConsistency.warnings.map((warning) => `Config warning: ${warning}`));
-  return { ...payload, summary: { ready: payload.node.ok && payload.writeAccess.baseDir && payload.files.configExists && payload.configConsistency.ok, warnings } };
+  const staticChecks = staticReadiness(payload);
+  const probeStartedAt = Date.now();
+  const liveChecks = liveReadiness(await probeSupervisor(paths), Date.now() - probeStartedAt);
+  const graphChecks = graphReadiness(paths);
+  const ok = [...staticChecks, ...liveChecks, ...graphChecks].every((check) => check.status === 'ok');
+  // CLI exit-code changes are a deliberate breaking decision deferred to CLI wiring.
+  return { ...payload, ok, static: staticChecks, live: liveChecks, graph: graphChecks, summary: { ready: ok, warnings } };
 }
 
 export function gatherDoctorFailure(error: unknown, options?: { configPath?: string }): Record<string, unknown> {
