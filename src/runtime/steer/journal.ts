@@ -11,8 +11,8 @@ export type SteerTransport = 'codex' | 'claude';
 export const STEER_JOURNAL_DEFAULT_MAXIMUM_BYTES = 256 * 1024;
 export const STEER_PAYLOAD_MAXIMUM_BYTES = 32 * 1024;
 export const STEER_REASON_MAXIMUM_BYTES = 32 * 1024;
-const MAXIMUM_STEER_ACTOR = '\uffff'.repeat(256);
-const MAXIMUM_STEER_ATTEMPT_ID = '\uffff'.repeat(256);
+const MAXIMUM_STEER_ACTOR = '\u0000'.repeat(256);
+const MAXIMUM_STEER_ATTEMPT_ID = '\u0000'.repeat(256);
 const MAXIMUM_STEER_TIMESTAMP = new Date(8.64e15).toISOString();
 
 
@@ -133,7 +133,7 @@ function parseEvent(value: unknown, roomId: string): SteerJournalEvent {
   if (event.digest !== digestSteerIntent({ recipient: event.recipient, kind: event.kind, payload, ...(event.turnId === undefined ? {} : { turnId: event.turnId }) })) throw new Error('Invalid steer journal digest');
   if (event.phase === 'sending' && (!Number.isSafeInteger(event.attempt) || (event.attempt ?? 0) < 1 || typeof event.attemptId !== 'string' || event.attemptId.length === 0 || event.attemptId.length > 256 || !timestamp(event.startedAt))) throw new Error('Invalid sending steer journal event');
   if (event.phase === 'acknowledged' && event.ackSource !== 'provider_ack' && event.ackSource !== 'operator_assumed') throw new Error('Invalid acknowledged steer journal event');
-  if ((event.phase === 'rejected' || event.phase === 'delivery_unknown') && (typeof event.reason !== 'string' || Buffer.byteLength(event.reason, 'utf8') > STEER_REASON_MAXIMUM_BYTES)) throw new Error('Invalid terminal steer journal event');
+  if ((event.phase === 'rejected' || event.phase === 'delivery_unknown') && (typeof event.reason !== 'string' || Buffer.byteLength(JSON.stringify(event.reason), 'utf8') > STEER_REASON_MAXIMUM_BYTES + 2)) throw new Error('Invalid terminal steer journal event');
   return { ...event, payload } as SteerJournalEvent;
 }
 
@@ -218,7 +218,7 @@ export function readSteerJournal(baseDir: string, roomId: string, maximumBytes =
 function ensureJournalDirectories(baseDir: string, roomId: string): string {
   return validateJournalAncestors(baseDir, roomId, true);
 }
-function reservationBytes(event: SteerJournalEvent, phase: 'sending' | 'rejected'): number {
+function reservationBytes(event: SteerJournalEvent, phase: 'sending' | 'acknowledged' | 'consumed' | 'rejected' | 'delivery_unknown'): number {
   const row = {
     schemaVersion: 1,
     roomId: event.roomId,
@@ -236,17 +236,29 @@ function reservationBytes(event: SteerJournalEvent, phase: 'sending' | 'rejected
     ...(event.turnId === undefined ? {} : { turnId: event.turnId }),
     ...(phase === 'sending'
       ? { attempt: Number.MAX_SAFE_INTEGER, attemptId: MAXIMUM_STEER_ATTEMPT_ID, startedAt: MAXIMUM_STEER_TIMESTAMP }
-      : { reason: 'x'.repeat(STEER_REASON_MAXIMUM_BYTES) }),
+      : phase === 'acknowledged'
+        ? { ackSource: 'provider_ack' as const }
+        : phase === 'rejected' || phase === 'delivery_unknown'
+          ? { reason: '\u0000'.repeat(Math.floor(STEER_REASON_MAXIMUM_BYTES / 6)) + 'xx' }
+          : {}),
   };
   return Buffer.byteLength(`${JSON.stringify(row)}\n`, 'utf8');
+}
+function maximumDeliveryReservationBytes(event: SteerJournalEvent): number {
+  return Math.max(
+    reservationBytes(event, 'rejected'),
+    reservationBytes(event, 'delivery_unknown'),
+    reservationBytes(event, 'acknowledged') + reservationBytes(event, 'consumed'),
+  );
 }
 function outstandingReservationBytes(events: SteerJournalEvent[]): number {
   const latest = new Map<string, SteerJournalEvent>();
   for (const event of events) latest.set(event.steerId, event);
   let reservation = 0;
   for (const event of latest.values()) {
-    if (event.phase === 'intent_durable') reservation += reservationBytes(event, 'sending') + reservationBytes(event, 'rejected');
-    else if (event.phase === 'sending') reservation += reservationBytes(event, 'rejected');
+    if (event.phase === 'intent_durable') reservation += reservationBytes(event, 'sending') + maximumDeliveryReservationBytes(event);
+    else if (event.phase === 'sending') reservation += maximumDeliveryReservationBytes(event);
+    else if (event.phase === 'acknowledged') reservation += reservationBytes(event, 'consumed');
   }
   return reservation;
 }

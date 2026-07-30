@@ -171,15 +171,26 @@ function graphReadiness(paths: ZigrixPaths): ReadinessCheck[] {
     if (fs.existsSync(roomsDir)) {
       const roomsStat = fs.lstatSync(roomsDir);
       if (!roomsStat.isDirectory() || roomsStat.isSymbolicLink()) throw new Error('unsafe');
-      const entries = fs.readdirSync(roomsDir, { withFileTypes: true });
-      for (const entry of entries) {
-        if (entry.isSymbolicLink()) throw new Error('unsafe');
+      const rooms: fs.Dirent[] = [];
+      let bounded = false;
+      const directory = fs.opendirSync(roomsDir, { bufferSize: 1 });
+      try {
+        for (let entry = directory.readSync(); entry !== null; entry = directory.readSync()) {
+          if (entry.isSymbolicLink()) throw new Error('unsafe');
+          if (!entry.isDirectory()) continue;
+          if (rooms.length >= GRAPH_MAX_ROOMS) {
+            bounded = true;
+            continue;
+          }
+          rooms.push(entry);
+        }
+      } finally {
+        directory.closeSync();
       }
-      const rooms = entries.filter((entry) => entry.isDirectory());
-      if (rooms.length > GRAPH_MAX_ROOMS) {
+      if (bounded) {
         checks.push(readinessCheck('room-manifests', 'warn', 'Room manifest check was bounded.', Date.now() - manifestsStart));
       } else {
-        for (const room of rooms) {
+        for (const room of rooms.sort((left, right) => left.name.localeCompare(right.name))) {
           if (!readRoomManifest(paths.baseDir, room.name)) throw new Error('missing');
         }
         checks.push(readinessCheck('room-manifests', 'ok', undefined, Date.now() - manifestsStart));

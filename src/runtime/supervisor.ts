@@ -17,7 +17,6 @@ import { createRoomSessionRegistry, type RoomSessionRegistry } from './rooms/reg
 import { RoomScheduler } from './scheduler.js';
 import {
   assumeSteerDelivered,
-  consumeSteer,
   dispatchRedirect,
   dispatchSteer,
   resendSteer,
@@ -383,14 +382,38 @@ function listRooms(
   if (!fs.existsSync(roomsDir)) return { generatedAt, rows: [], truncated: false };
   const roomsStat = fs.lstatSync(roomsDir);
   if (!roomsStat.isDirectory() || roomsStat.isSymbolicLink()) throw new Error('Unsafe rooms directory');
-  const candidates = fs.readdirSync(roomsDir, { withFileTypes: true })
-    .map((entry) => ({ roomId: entry.name, unsafe: !entry.isDirectory() || entry.isSymbolicLink() }))
-    .sort((left, right) => left.roomId.localeCompare(right.roomId));
   // Unfiltered requests scan only enough candidates to fill the row limit. Filtered
   // requests may inspect up to the fixed scan budget to find matching rows.
   const scanLimit = input.taskId === undefined ? input.limit : ROOM_SUMMARY_MAX_CANDIDATES;
-  const selected = candidates.slice(0, scanLimit);
-  let truncated = candidates.length > selected.length;
+  const candidates: Array<{ roomId: string; unsafe: boolean }> = [];
+  let largestCandidate = -1;
+  let truncated = false;
+  const directory = fs.opendirSync(roomsDir, { bufferSize: 1 });
+  try {
+    for (let entry = directory.readSync(); entry !== null; entry = directory.readSync()) {
+      if (candidates.length < scanLimit) {
+        candidates.push({ roomId: entry.name, unsafe: !entry.isDirectory() || entry.isSymbolicLink() });
+        if (candidates.length === scanLimit) {
+          largestCandidate = candidates.reduce(
+            (largest, current, index) => current.roomId.localeCompare(candidates[largest]!.roomId) > 0 ? index : largest,
+            0,
+          );
+        }
+        continue;
+      }
+      truncated = true;
+      if (entry.name.localeCompare(candidates[largestCandidate]!.roomId) < 0) {
+        candidates[largestCandidate] = { roomId: entry.name, unsafe: !entry.isDirectory() || entry.isSymbolicLink() };
+        largestCandidate = candidates.reduce(
+          (largest, current, index) => current.roomId.localeCompare(candidates[largest]!.roomId) > 0 ? index : largest,
+          0,
+        );
+      }
+    }
+  } finally {
+    directory.closeSync();
+  }
+  const selected = candidates.sort((left, right) => left.roomId.localeCompare(right.roomId));
   const rows: RoomListRow[] = [];
   for (const candidate of selected) {
     const roomId = candidate.roomId;
@@ -504,9 +527,6 @@ function currentRoom(baseDir: string, input: Pick<RoomSteerRequest, 'roomId' | '
   return manifest;
 }
 
-function markSteerConsumed(baseDir: string, input: { roomId: string; steerId: string; leaseEpoch: number; actor: string }): void {
-  consumeSteer({ baseDir, ...input });
-}
 
 async function steerRoom(baseDir: string, sessions: RoomSessionRegistry, input: RoomSteerRequest): Promise<RoomSteerResult> {
   const manifest = currentRoom(baseDir, input);
@@ -519,20 +539,8 @@ async function steerRoom(baseDir: string, sessions: RoomSessionRegistry, input: 
     if (!recipient) throw roomError('not_found', 'Steer not found');
     const provider = sessions.providerFor({ roomId: manifest.roomId, taskId: manifest.taskId, recipient });
     if (!provider) throw roomError('capability_unsupported', `Room provider is unavailable for ${recipient}`);
-    const consumedSteerIds = new Set<string>();
-    const observedProvider = async (request: Parameters<typeof provider>[0]) => {
-      const result = await provider(request);
-      if (result.acknowledged && result.consumed === true) consumedSteerIds.add(request.steerId);
-      return result;
-    };
-    const consumeIfReported = (event: { steerId: string }) => {
-      if (consumedSteerIds.has(event.steerId)) {
-        markSteerConsumed(baseDir, { roomId: input.roomId, steerId: event.steerId, leaseEpoch: input.leaseEpoch, actor: input.actor });
-      }
-    };
     const dispatch = async (idempotencyKey: string, kind: 'input' | 'interrupt', payload: unknown, turnId?: string) => {
-      const event = await dispatchSteer({ baseDir, roomId: input.roomId, leaseEpoch: input.leaseEpoch, idempotencyKey, recipient, actor: input.actor, kind, payload, ...(turnId === undefined ? {} : { turnId }), provider: observedProvider });
-      consumeIfReported(event);
+      await dispatchSteer({ baseDir, roomId: input.roomId, leaseEpoch: input.leaseEpoch, idempotencyKey, recipient, actor: input.actor, kind, payload, ...(turnId === undefined ? {} : { turnId }), provider });
     };
     if (input.action === 'interrupt') {
       await dispatch(input.idempotencyKey, 'interrupt', input.payload, input.turnId);
@@ -547,13 +555,10 @@ async function steerRoom(baseDir: string, sessions: RoomSessionRegistry, input: 
         actor: input.actor,
         payload: input.payload,
         ...(input.turnId === undefined ? {} : { turnId: input.turnId }),
-        provider: observedProvider,
+        provider,
       });
-      consumeIfReported(events.interrupt);
-      if (events.input) consumeIfReported(events.input);
     } else {
-      const event = await resendSteer({ baseDir, roomId: input.roomId, leaseEpoch: input.leaseEpoch, steerId: input.steerId, actor: input.actor, provider: observedProvider });
-      consumeIfReported(event);
+      await resendSteer({ baseDir, roomId: input.roomId, leaseEpoch: input.leaseEpoch, steerId: input.steerId, actor: input.actor, provider });
     }
   }
   const projection = projectRoom(baseDir, input.roomId);

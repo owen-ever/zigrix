@@ -210,4 +210,40 @@ describe('runtime steer journal', () => {
       ['pending-1', 'rejected'], ['pending-2', 'rejected'],
     ]);
   });
+  it('bounds control-character provider errors by their serialized JSON bytes', async () => {
+    const baseDir = setup();
+    const rejected = await dispatchSteer(request(baseDir, async () => ({
+      acknowledged: false as const,
+      reason: '\u0000'.repeat(32 * 1024),
+    })));
+    expect(rejected.phase).toBe('rejected');
+    expect(Buffer.byteLength(JSON.stringify(rejected.reason), 'utf8')).toBeLessThanOrEqual(32 * 1024 + 2);
+    expect(readSteerJournal(baseDir, 'room-a').at(-1)).toMatchObject({ phase: 'rejected', reason: rejected.reason });
+  });
+  it('bounds control-character provider exceptions by their serialized JSON bytes', async () => {
+    const baseDir = setup();
+    const unknown = await dispatchSteer(request(baseDir, async () => {
+      throw new Error('\u0000'.repeat(32 * 1024));
+    }));
+    expect(unknown.phase).toBe('delivery_unknown');
+    expect(Buffer.byteLength(JSON.stringify(unknown.reason), 'utf8')).toBeLessThanOrEqual(32 * 1024 + 2);
+    expect(readSteerJournal(baseDir, 'room-a').at(-1)).toMatchObject({ phase: 'delivery_unknown', reason: unknown.reason });
+  });
+  it('records acknowledged and consumed outcomes for concurrent consumed providers', async () => {
+    const baseDir = setup();
+    await Promise.all(Array.from({ length: 3 }, (_, index) => dispatchSteer(request(
+      baseDir,
+      async () => ({ acknowledged: true as const, consumed: true }),
+      { idempotencyKey: `consumed-${index}` },
+    ))));
+    const phases = readSteerJournal(baseDir, 'room-a').reduce<Record<string, string[]>>((bySteer, event) => {
+      (bySteer[event.steerId] ??= []).push(event.phase);
+      return bySteer;
+    }, {});
+    expect(Object.values(phases)).toEqual([
+      ['intent_durable', 'sending', 'acknowledged', 'consumed'],
+      ['intent_durable', 'sending', 'acknowledged', 'consumed'],
+      ['intent_durable', 'sending', 'acknowledged', 'consumed'],
+    ]);
+  });
 });

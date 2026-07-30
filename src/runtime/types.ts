@@ -150,9 +150,10 @@ export type RoomSteerProviderRequest = {
   attemptId: string;
 };
 
-export type RoomSteerProvider = (request: RoomSteerProviderRequest) => Promise<
-  { acknowledged: true; consumed?: boolean } | { acknowledged: false; reason?: string }
->;
+export type RoomSteerProviderResult =
+  | { acknowledged: true; consumed?: boolean }
+  | { acknowledged: false; reason?: string };
+export type RoomSteerProvider = (request: RoomSteerProviderRequest) => Promise<RoomSteerProviderResult>;
 export type SteerProvider = RoomSteerProvider;
 
 

@@ -160,6 +160,24 @@ describe('room.list summary', () => {
     expect(readFileSync.mock.calls.some(([filename]) => filename === manifestPath)).toBe(false);
     readFileSync.mockRestore();
   });
+  it('collects only the room-list scan budget before sorting candidates', () => {
+    const paths = setup();
+    for (const suffix of ['a', ...Array.from({ length: 64 }, (_, index) => `z-${String(index).padStart(2, '0')}`)]) {
+      createRoom(paths.baseDir, `room-${suffix}`, 'TASK-A');
+    }
+    const roomsDir = path.join(paths.baseDir, 'rooms');
+    const readdirSync = vi.spyOn(fs, 'readdirSync');
+
+    try {
+      expect(readRoomSummary(paths, { limit: 1 })).toMatchObject({
+        rows: [expect.objectContaining({ roomId: 'room-a' })],
+        truncated: true,
+      });
+      expect(readdirSync.mock.calls.some(([directory]) => directory === roomsDir)).toBe(false);
+    } finally {
+      readdirSync.mockRestore();
+    }
+  });
   it('marks rooms with logs beyond the summary read bound as unreadable', () => {
     const paths = setup();
     createRoom(paths.baseDir, 'room-large-events', 'TASK-A');

@@ -1,11 +1,12 @@
 import crypto from 'node:crypto';
 import { strictCanonicalJsonData } from '../../state/task-store.js';
 import { readRoomManifest } from '../rooms/manifest.js';
-import { appendSteerJournalWhileLocked, digestSteerIntent, readSteerJournal, STEER_REASON_MAXIMUM_BYTES, SteerConflictError, steerIdFor, steerTransportForRecipient, withSteerRoomLock, type SteerJournalEvent, type SteerTransport } from './journal.js';
+import type { RoomSteerProviderRequest, RoomSteerProviderResult } from '../types.js';
+import { appendSteerJournalWhileLocked, digestSteerIntent, readSteerJournal, STEER_REASON_MAXIMUM_BYTES, SteerConflictError, steerIdFor, steerTransportForRecipient, withSteerRoomLock, type SteerJournalEvent } from './journal.js';
 
 export type { SteerTransport } from './journal.js';
 export type SteerKind = 'input' | 'interrupt';
-export type SteerProvider = (request: { roomId: string; steerId: string; transport: SteerTransport; kind: SteerKind; payload: unknown; turnId?: string; attempt: number; attemptId: string }) => Promise<{ acknowledged: true } | { acknowledged: false; reason?: string }>;
+export type SteerProvider = (request: RoomSteerProviderRequest) => Promise<RoomSteerProviderResult>;
 
 export type DispatchSteerInput = { baseDir: string; roomId: string; leaseEpoch: number; idempotencyKey: string; recipient: string; actor: string; kind?: SteerKind; payload: unknown; turnId?: string; provider: SteerProvider; now?: () => Date };
 export type SteerMutationInput = { baseDir: string; roomId: string; steerId: string; leaseEpoch: number; actor: string; now?: () => Date };
@@ -25,18 +26,27 @@ function appendFromIntent(baseDir: string, intent: SteerJournalEvent, leaseEpoch
 }
 function sendingRequest(event: SteerJournalEvent) { return { roomId: event.roomId, steerId: event.steerId, transport: steerTransportForRecipient(event.recipient), kind: event.kind, payload: event.payload, ...(event.turnId === undefined ? {} : { turnId: event.turnId }), attempt: event.attempt!, attemptId: event.attemptId! }; }
 function boundedReason(reason: string): string {
-  let bounded = Buffer.from(reason, 'utf8').subarray(0, STEER_REASON_MAXIMUM_BYTES).toString('utf8');
-  while (Buffer.byteLength(bounded, 'utf8') > STEER_REASON_MAXIMUM_BYTES) bounded = bounded.slice(0, -1);
+  let bounded = reason;
+  while (Buffer.byteLength(JSON.stringify(bounded), 'utf8') > STEER_REASON_MAXIMUM_BYTES + 2) bounded = bounded.slice(0, -1);
   return bounded;
 }
-function complete(baseDir: string, request: SteerJournalEvent, actor: string, now: (() => Date) | undefined, phase: 'acknowledged' | 'rejected' | 'delivery_unknown', extra: Partial<SteerJournalEvent>): SteerJournalEvent {
-  return withSteerRoomLock(baseDir, request.roomId, () => { assertLease(baseDir, request.roomId, request.leaseEpoch); const events = readSteerJournal(baseDir, request.roomId); const current = latest(events, request.steerId); if (!current || current.phase !== 'sending' || current.attemptId !== request.attemptId) throw new StaleSteerTransitionError(request.roomId, request.steerId); return appendFromIntent(baseDir, intentFor(events, request.steerId), request.leaseEpoch, phase, actor, clock(now), extra); });
+function complete(baseDir: string, request: SteerJournalEvent, actor: string, now: (() => Date) | undefined, phase: 'acknowledged' | 'rejected' | 'delivery_unknown', extra: Partial<SteerJournalEvent>, consumed = false): SteerJournalEvent {
+  return withSteerRoomLock(baseDir, request.roomId, () => {
+    assertLease(baseDir, request.roomId, request.leaseEpoch);
+    const events = readSteerJournal(baseDir, request.roomId);
+    const current = latest(events, request.steerId);
+    if (!current || current.phase !== 'sending' || current.attemptId !== request.attemptId) throw new StaleSteerTransitionError(request.roomId, request.steerId);
+    const intent = intentFor(events, request.steerId);
+    const completed = appendFromIntent(baseDir, intent, request.leaseEpoch, phase, actor, clock(now), extra);
+    if (consumed) appendFromIntent(baseDir, intent, request.leaseEpoch, 'consumed', actor, clock(now));
+    return completed;
+  });
 }
 async function deliver(input: { baseDir: string; provider: SteerProvider; actor: string; now?: () => Date }, sending: SteerJournalEvent): Promise<SteerJournalEvent> {
   try {
     const result = await input.provider(sendingRequest(sending));
     return result.acknowledged
-      ? complete(input.baseDir, sending, input.actor, input.now, 'acknowledged', { ackSource: 'provider_ack' })
+      ? complete(input.baseDir, sending, input.actor, input.now, 'acknowledged', { ackSource: 'provider_ack' }, result.consumed === true)
       : complete(input.baseDir, sending, input.actor, input.now, 'rejected', { reason: boundedReason(result.reason ?? 'Provider rejected steer write') });
   } catch (error) {
     if (error instanceof StaleSteerTransitionError || error instanceof StaleSteerLeaseError) throw error;
