@@ -44,7 +44,7 @@ import { listRules, renderTemplate, validateRules, type TemplateKind } from './r
 import { runWorkflow, summarizeRun } from './runner/run.js';
 import { loadRunRecord } from './runner/store.js';
 import { readRoomEvents } from './state/room-events.js';
-import { probeSupervisor, readRoomSummary, startOrAttachSupervisor } from './runtime/supervisor.js';
+import { attachSupervisorIfRunning, readRoomSummary, startOrAttachSupervisor } from './runtime/supervisor.js';
 import { runScenarioC } from './runtime/scenario.js';
 import { ensureBaseState, resolvePaths } from './state/paths.js';
 import {
@@ -1938,17 +1938,17 @@ runtime
     const loaded = loadRuntime();
     const limit = parseIntegerOption(options.limit, '--limit', 1, 1000);
     const request = { ...(options.taskId === undefined ? {} : { taskId: options.taskId }), limit };
-    // Listing rooms is a diagnostic read: attach to a running supervisor when one exists,
-    // otherwise read durable state directly. Never elect a leader, which would adopt rooms
-    // and bump every manifest lease as a side effect of a read-only command.
-    const probe = await probeSupervisor(loaded.paths);
+    // Listing rooms is a diagnostic read. Attach only: never elect a leader, which would
+    // adopt rooms and bump every manifest lease as a side effect of a read-only command.
+    // This must be structural rather than a probe-then-start check, which could still
+    // elect if the supervisor exits between the probe and the attach.
+    const attached = await attachSupervisorIfRunning(loaded.paths);
     let summary;
-    if (probe.reachable) {
-      const supervisor = await startOrAttachSupervisor(loaded.paths);
+    if (attached) {
       try {
-        summary = await supervisor.listRooms(request);
+        summary = await attached.listRooms(request);
       } finally {
-        await supervisor.close();
+        await attached.close();
       }
     } else {
       summary = readRoomSummary(loaded.paths, request);

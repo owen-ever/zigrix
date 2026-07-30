@@ -32,6 +32,7 @@ export const DEFAULT_GLOBAL_SESSIONS = 8;
 const ATTACH_RETRY_ATTEMPTS = 20;
 const ATTACH_RETRY_DELAY_MS = 10;
 const SAFE_UNIX_SOCKET_PATH_BYTES = 96;
+const ROOM_SUMMARY_MAX_LOG_BYTES = 256 * 1024;
 
 export class SupervisorStartupError extends Error {
   readonly code = 'supervisor_unavailable';
@@ -127,21 +128,27 @@ function ensureRuntimeDirectory(runtimeDir: string): void {
   if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`Runtime directory is unsafe: ${runtimeDir}`);
   fs.chmodSync(runtimeDir, 0o700);
 }
-
-function resolveSupervisorSocketPath(baseDir: string, runtimeDir: string): string {
+function supervisorSocketPath(baseDir: string, runtimeDir: string): string {
   const directPath = path.join(runtimeDir, 'supervisor.sock');
   if (Buffer.byteLength(directPath, 'utf8') <= SAFE_UNIX_SOCKET_PATH_BYTES) return directPath;
-
   const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
-  const shortDirectory = path.join('/tmp', `zigrix-supervisor-${uid}`);
+  const key = crypto.createHash('sha256').update(path.resolve(baseDir)).digest('hex').slice(0, 32);
+  return path.join('/tmp', `zigrix-supervisor-${uid}`, `${key}.supervisor.sock`);
+}
+
+
+function resolveSupervisorSocketPath(baseDir: string, runtimeDir: string): string {
+  const socketPath = supervisorSocketPath(baseDir, runtimeDir);
+  if (path.dirname(socketPath) === runtimeDir) return socketPath;
+  const shortDirectory = path.dirname(socketPath);
+  const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
   fs.mkdirSync(shortDirectory, { recursive: true, mode: 0o700 });
   const stat = fs.lstatSync(shortDirectory);
   if (!stat.isDirectory() || stat.isSymbolicLink() || (typeof process.getuid === 'function' && stat.uid !== uid)) {
     throw new SupervisorStartupError(`Supervisor socket directory is unsafe: ${shortDirectory}`);
   }
   fs.chmodSync(shortDirectory, 0o700);
-  const key = crypto.createHash('sha256').update(path.resolve(baseDir)).digest('hex').slice(0, 32);
-  return path.join(shortDirectory, `${key}.supervisor.sock`);
+  return socketPath;
 }
 function parseGoldenPathOptions(value: unknown): Omit<CodexGoldenPathOptions, 'adapterFactory'> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('golden.run requires an options object');
@@ -289,8 +296,18 @@ function readRoomEventSummary(baseDir: string, roomId: string, taskId: string): 
     throw error;
   }
   try {
-    if (!fs.fstatSync(fd).isFile()) throw new Error('Unsafe room event file');
-    const text = fs.readFileSync(fd, 'utf8');
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw new Error('Unsafe room event file');
+    if (stat.size > ROOM_SUMMARY_MAX_LOG_BYTES) throw new Error('Room event log exceeds summary read limit');
+    const bytes = Buffer.alloc(stat.size);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const read = fs.readSync(fd, bytes, offset, bytes.length - offset, offset);
+      if (read === 0) break;
+      offset += read;
+    }
+    if (offset !== stat.size || fs.fstatSync(fd).size !== stat.size) throw new Error('Room event log changed while reading');
+    const text = bytes.toString('utf8');
     const complete = text.lastIndexOf('\n');
     if (complete < 0) return [];
     const rows = text.slice(0, complete).split('\n');
@@ -355,7 +372,7 @@ function roomListRow(paths: ZigrixPaths, sessions: RoomSessionRegistry | undefin
     taskId: manifest.taskId,
     leaseEpoch: manifest.leaseEpoch,
     eventCount: events.length,
-    steerCount: readSteerJournal(paths.baseDir, manifest.roomId).length,
+    steerCount: readSteerJournal(paths.baseDir, manifest.roomId, ROOM_SUMMARY_MAX_LOG_BYTES).length,
     taskStatus: readTaskMetadata(paths, manifest.taskId)?.status ?? 'UNKNOWN',
     worktree: currentWorktree,
     sessions: roomListSessions(sessions, scheduler, manifest.roomId),
@@ -383,28 +400,26 @@ function listRooms(
   if (!fs.existsSync(roomsDir)) return { generatedAt, rows: [], truncated: false };
   const candidates = fs.readdirSync(roomsDir, { withFileTypes: true })
     .filter((entry) => entry.isDirectory() && !entry.isSymbolicLink())
-    .flatMap((entry): Array<{ roomId: string; manifest?: RoomManifest; diagnostic?: 'manifest_invalid' | 'room_read_failed' }> => {
-      try {
-        const manifest = readRoomManifest(paths.baseDir, entry.name);
-        if (!manifest) return input.taskId === undefined ? [{ roomId: entry.name, diagnostic: 'manifest_invalid' }] : [];
-        if (input.taskId !== undefined && manifest.taskId !== input.taskId) return [];
-        return [{ roomId: entry.name, manifest }];
-      } catch (error) {
-        return input.taskId === undefined ? [{ roomId: entry.name, diagnostic: roomManifestDiagnostic(error) }] : [];
-      }
-    })
-    .sort((left, right) => left.roomId.localeCompare(right.roomId));
+    .map((entry) => entry.name)
+    .sort((left, right) => left.localeCompare(right));
   const selected = candidates.slice(0, input.limit);
   let truncated = candidates.length > selected.length;
   const rows: RoomListRow[] = [];
-  for (const candidate of selected) {
+  for (const roomId of selected) {
     let row: RoomListRow;
     try {
-      row = candidate.manifest
-        ? roomListRow(paths, sessions, scheduler, candidate.manifest)
-        : roomListDiagnostic(candidate.roomId, candidate.diagnostic!);
-    } catch {
-      row = roomListDiagnostic(candidate.roomId, 'room_read_failed');
+      const manifest = readRoomManifest(paths.baseDir, roomId);
+      if (!manifest) {
+        if (input.taskId !== undefined) continue;
+        row = roomListDiagnostic(roomId, 'manifest_invalid');
+      } else if (input.taskId !== undefined && manifest.taskId !== input.taskId) {
+        continue;
+      } else {
+        row = roomListRow(paths, sessions, scheduler, manifest);
+      }
+    } catch (error) {
+      if (input.taskId !== undefined && roomManifestDiagnostic(error) === 'manifest_invalid') continue;
+      row = roomListDiagnostic(roomId, roomManifestDiagnostic(error));
     }
     const rowBytes = Buffer.byteLength(JSON.stringify(row), 'utf8');
     const responseBytes = Buffer.byteLength(JSON.stringify({ generatedAt, rows: [...rows, row], truncated: true }), 'utf8');
@@ -816,15 +831,29 @@ async function attachIfRunning(socketPath: string, tokenPath: string, token: str
   }
 }
 /**
+ * Attaches to an already-running supervisor without creating runtime state,
+ * participating in leader election, or changing room leases.
+ */
+export async function attachSupervisorIfRunning(paths: ZigrixPaths): Promise<NativeGatewaySupervisor | undefined> {
+  const runtimeDir = path.join(paths.baseDir, 'runtime');
+  const socketPath = supervisorSocketPath(paths.baseDir, runtimeDir);
+  const tokenPath = path.join(runtimeDir, 'supervisor.token');
+  if (!fs.existsSync(socketPath) || !fs.existsSync(tokenPath)) return undefined;
+  try {
+    return await attachIfRunning(socketPath, tokenPath, readProbeToken(tokenPath));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+
+/**
  * Authenticates to an already-running supervisor without creating runtime state
  * or participating in leader election.
  */
 export async function probeSupervisor(paths: ZigrixPaths, timeoutMs = 500): Promise<SupervisorProbe> {
   const runtimeDir = path.join(paths.baseDir, 'runtime');
-  const directSocketPath = path.join(runtimeDir, 'supervisor.sock');
-  const socketPath = Buffer.byteLength(directSocketPath, 'utf8') <= SAFE_UNIX_SOCKET_PATH_BYTES
-    ? directSocketPath
-    : path.join('/tmp', `zigrix-supervisor-${typeof process.getuid === 'function' ? process.getuid() : 0}`, `${crypto.createHash('sha256').update(path.resolve(paths.baseDir)).digest('hex').slice(0, 32)}.supervisor.sock`);
+  const socketPath = supervisorSocketPath(paths.baseDir, runtimeDir);
   const tokenPath = path.join(runtimeDir, 'supervisor.token');
   if (!fs.existsSync(socketPath) || !fs.existsSync(tokenPath)) {
     return { reachable: false, attached: false, capabilities: [], reason: 'unreachable' };
@@ -833,7 +862,9 @@ export async function probeSupervisor(paths: ZigrixPaths, timeoutMs = 500): Prom
   const deadline = Date.now() + timeoutMs;
   try {
     const token = readProbeToken(tokenPath);
-    await authenticateSupervisorIpc(socketPath, token);
+    const remainingForHello = deadline - Date.now();
+    if (remainingForHello <= 0) return { reachable: false, attached: false, capabilities: [], reason: 'unreachable' };
+    await authenticateSupervisorIpc(socketPath, token, remainingForHello);
     const remaining = deadline - Date.now();
     if (remaining <= 0) return { reachable: false, attached: false, capabilities: [], reason: 'unreachable' };
     const ping = await callSupervisorIpc(socketPath, token, 'ping', undefined, remaining);

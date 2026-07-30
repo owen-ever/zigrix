@@ -312,9 +312,10 @@ export const zigrixConfigJsonSchema = {
               type: 'string',
               minLength: 1,
               maxLength: 255,
-              // Mirrors gitRefSchema: no leading/trailing slash, no ".." "@{" or "//",
-              // no control characters, no space ~ ^ : ? * [ or backslash, no ".lock" component.
-              pattern: '^(?!/)(?!.*//)(?!.*\\.\\.)(?!.*@\\{)(?!.*[ ~^:?*\\[\\\\])(?!.*\\.lock(?:/|$))[^\\u0000-\\u001f\\u007f]+(?<!/)$',
+              // Mirrors gitRefSchema exactly: not "@", no leading/trailing "." or "/",
+              // no ".." "@{" or "//", no ".lock" component, no control characters,
+              // and none of space ~ ^ : ? * [ or backslash.
+              pattern: '^(?!@$)(?![./])(?!.*//)(?!.*\\.\\.)(?!.*@\\{)(?!.*\\.lock(?:/|$))(?!.*[ ~^:?*\\[\\\\])[^\\u0000-\\u001f\\u007f]*[^./\\u0000-\\u001f\\u007f]$',
             },
           },
           additionalProperties: false,

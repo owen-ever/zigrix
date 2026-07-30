@@ -2,13 +2,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { defaultConfig } from '../src/config/defaults.js';
 import { zigrixConfigSchema } from '../src/config/schema.js';
 import { callSupervisorIpc } from '../src/runtime/ipc/client.js';
 import { writeRoomManifest } from '../src/runtime/rooms/manifest.js';
-import { probeSupervisor, readRoomSummary, startOrAttachSupervisor } from '../src/runtime/supervisor.js';
+import { attachSupervisorIfRunning, probeSupervisor, readRoomSummary, startOrAttachSupervisor } from '../src/runtime/supervisor.js';
 import { appendRoomEvent, ensureRoomCreated } from '../src/state/room-events.js';
 import { resolvePaths } from '../src/state/paths.js';
 
@@ -119,6 +119,46 @@ describe('room.list summary', () => {
       expect.objectContaining({ roomId: 'room-unreadable', diagnostic: 'room_read_failed' }),
     ]));
   });
+  it('does not read logs or manifests for rooms beyond the selected limit', () => {
+    const paths = setup();
+    createRoom(paths.baseDir, 'room-a', 'TASK-A');
+    createRoom(paths.baseDir, 'room-z', 'TASK-Z');
+    fs.writeFileSync(path.join(paths.baseDir, 'rooms', 'room-z', 'events.jsonl'), Buffer.alloc(300 * 1024));
+    const manifestPath = path.join(paths.baseDir, 'rooms', 'room-z', 'manifest.json');
+    const readFileSync = vi.spyOn(fs, 'readFileSync');
+
+    const summary = readRoomSummary(paths, { limit: 1 });
+
+    expect(summary).toMatchObject({ rows: [expect.objectContaining({ roomId: 'room-a' })], truncated: true });
+    expect(readFileSync.mock.calls.some(([filename]) => filename === manifestPath)).toBe(false);
+    readFileSync.mockRestore();
+  });
+  it('marks rooms with logs beyond the summary read bound as unreadable', () => {
+    const paths = setup();
+    createRoom(paths.baseDir, 'room-large-events', 'TASK-A');
+    createRoom(paths.baseDir, 'room-large-steer', 'TASK-B');
+    fs.writeFileSync(path.join(paths.baseDir, 'rooms', 'room-large-events', 'events.jsonl'), Buffer.alloc(300 * 1024));
+    const journalDirectory = path.join(paths.baseDir, 'rooms', 'room-large-steer', 'steer');
+    fs.mkdirSync(journalDirectory);
+    fs.writeFileSync(path.join(journalDirectory, 'journal.jsonl'), Buffer.alloc(300 * 1024));
+
+    const summary = readRoomSummary(paths, { limit: 10 });
+
+    expect(summary.rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ roomId: 'room-large-events', diagnostic: 'room_read_failed' }),
+      expect.objectContaining({ roomId: 'room-large-steer', diagnostic: 'room_read_failed' }),
+    ]));
+  });
+  it('does not create runtime state when attaching without a running supervisor', async () => {
+    const paths = setup();
+    const before = directoryBytes(paths.baseDir);
+
+    await expect(attachSupervisorIfRunning(paths)).resolves.toBeUndefined();
+
+    expect(directoryBytes(paths.baseDir)).toEqual(before);
+    expect(fs.existsSync(path.join(paths.baseDir, '.locks', 'supervisor-leader.lock'))).toBe(false);
+    expect(fs.existsSync(path.join(paths.baseDir, 'runtime'))).toBe(false);
+  });
   it('probes without mutating files and cancels a timed-out ping', async () => {
     const paths = setup();
     const runtimeDir = path.join(paths.baseDir, 'runtime');
@@ -150,6 +190,26 @@ describe('room.list summary', () => {
     expect(closed).toBe(true);
     expect(fs.statSync(tokenPath).mode).toBe(mode);
     expect(directoryBytes(paths.baseDir)).toEqual(before);
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  it('cancels a stalled hello within the probe deadline', async () => {
+    const paths = setup();
+    const runtimeDir = path.join(paths.baseDir, 'runtime');
+    fs.mkdirSync(runtimeDir);
+    const token = 'b'.repeat(64);
+    fs.writeFileSync(path.join(runtimeDir, 'supervisor.token'), `${token}\n`, { mode: 0o400 });
+    const socketPath = path.join(runtimeDir, 'supervisor.sock');
+    let closed = false;
+    const server = net.createServer((socket) => {
+      socket.once('data', () => socket.once('close', () => { closed = true; }));
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+
+    const startedAt = Date.now();
+    await expect(probeSupervisor(paths, 25)).resolves.toMatchObject({ reachable: false, reason: 'unhealthy' });
+    expect(Date.now() - startedAt).toBeLessThan(500);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(closed).toBe(true);
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 });

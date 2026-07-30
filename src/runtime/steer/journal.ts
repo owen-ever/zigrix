@@ -125,12 +125,33 @@ function validateJournal(events: SteerJournalEvent[], roomId: string): void {
   }
 }
 
-export function readSteerJournal(baseDir: string, roomId: string): SteerJournalEvent[] {
+export function readSteerJournal(baseDir: string, roomId: string, maximumBytes = Number.MAX_SAFE_INTEGER): SteerJournalEvent[] {
   const filename = steerJournalPath(baseDir, roomId);
-  if (!fs.existsSync(filename)) return [];
-  const events = fs.readFileSync(filename, 'utf8').split('\n').filter(Boolean).map((line) => parseEvent(JSON.parse(line), roomId));
-  validateJournal(events, roomId);
-  return events;
+  let fd: number;
+  try {
+    fd = fs.openSync(filename, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw new Error('Unsafe steer journal');
+    if (stat.size > maximumBytes) throw new Error('Steer journal exceeds summary read limit');
+    const bytes = Buffer.alloc(stat.size);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const read = fs.readSync(fd, bytes, offset, bytes.length - offset, offset);
+      if (read === 0) break;
+      offset += read;
+    }
+    if (offset !== stat.size || fs.fstatSync(fd).size !== stat.size) throw new Error('Steer journal changed while reading');
+    const events = bytes.toString('utf8').split('\n').filter(Boolean).map((line) => parseEvent(JSON.parse(line), roomId));
+    validateJournal(events, roomId);
+    return events;
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 function ensureJournalDirectories(filename: string): void {

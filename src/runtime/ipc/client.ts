@@ -60,9 +60,9 @@ export function callSupervisorIpc(
   });
 }
 
-export async function authenticateSupervisorIpc(socketPath: string, token: string): Promise<void> {
+export async function authenticateSupervisorIpc(socketPath: string, token: string, timeoutMs = 2_000): Promise<void> {
   const nonce = crypto.randomBytes(32).toString('hex');
-  const result = await callSupervisorIpc(socketPath, '', 'hello', { nonce });
+  const result = await callSupervisorIpc(socketPath, '', 'hello', { nonce }, timeoutMs);
   if (!result || typeof result !== 'object' || Array.isArray(result)) {
     throw new SupervisorIpcError('protocol', 'Supervisor hello response is invalid');
   }
