@@ -614,7 +614,7 @@ function verifyTask(paths: ZigrixPaths, snapshot: TaskMetadataV2, events: TaskAu
 }
 
 export function validateTaskIndex(raw: unknown, snapshots?: TaskMetadataV2[]): { ok: boolean; issues: string[]; index?: TaskIndex } {
-  if (!isRecord(raw) || raw.schemaVersion !== 2 || !Number.isFinite(Date.parse(String(raw.generatedAt ?? ''))) || !Array.isArray(raw.tasks) ||
+  if (!isRecord(raw) || raw.schemaVersion !== 2 || typeof raw.generatedAt !== 'string' || !Number.isFinite(Date.parse(raw.generatedAt)) || !Array.isArray(raw.tasks) ||
       Object.keys(raw).some((key) => !['schemaVersion', 'generatedAt', 'tasks'].includes(key))) {
     return { ok: false, issues: ['index has an invalid schema-2 envelope'] };
   }
@@ -625,7 +625,7 @@ export function validateTaskIndex(raw: unknown, snapshots?: TaskMetadataV2[]): {
     if (!isRecord(value) || typeof value.taskId !== 'string' || !value.taskId ||
         value.schemaVersion !== 2 || typeof value.revision !== 'number' || !Number.isSafeInteger(value.revision) || value.revision < 0 ||
         typeof value.title !== 'string' || !value.title || !isTaskStatus(value.status) ||
-        !Number.isFinite(Date.parse(String(value.updatedAt ?? ''))) ||
+        typeof value.updatedAt !== 'string' || !Number.isFinite(Date.parse(value.updatedAt)) ||
         Object.keys(value).some((key) => !['taskId', 'schemaVersion', 'revision', 'title', 'status', 'updatedAt'].includes(key)) ||
         indexed.has(value.taskId)) {
       issues.push('index has an invalid or duplicate task entry');

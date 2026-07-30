@@ -109,26 +109,23 @@ describe('config path source-of-truth behavior', () => {
 
     const taskId = 'DEV-20260325-001';
     fs.writeFileSync(path.join(dataHome, 'index.json'), JSON.stringify({
-      updatedAt: '2026-03-25T00:00:00.000Z',
-      activeTasks: {
-        [taskId]: { status: 'REPORTED', updatedAt: '2026-03-25T00:00:00.000Z' },
-      },
-      statusBuckets: {
-        REPORTED: [{ taskId }],
-      },
-      recentEvents: [],
+      schemaVersion: 2,
+      generatedAt: '2026-03-25T00:00:00.000Z',
+      tasks: [
+        { taskId, schemaVersion: 2, revision: 1, title: 'Path SoT task', status: 'IN_PROGRESS', updatedAt: '2026-03-25T00:00:00.000Z' },
+      ],
     }, null, 2));
     fs.writeFileSync(path.join(dataHome, 'tasks.jsonl'), JSON.stringify({
       ts: '2026-03-25T00:00:00.000Z',
-      event: 'reported',
+      event: 'started',
       taskId,
-      status: 'REPORTED',
+      status: 'IN_PROGRESS',
       title: 'Path SoT task',
     }) + '\n');
     fs.writeFileSync(path.join(dataHome, 'tasks', `${taskId}.meta.json`), JSON.stringify({
       taskId,
       title: 'Path SoT task',
-      status: 'REPORTED',
+      status: 'IN_PROGRESS',
       scale: 'normal',
     }, null, 2));
 

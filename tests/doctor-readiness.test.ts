@@ -142,7 +142,9 @@ describe('doctor readiness', () => {
   });
   it.each([
     ['a corrupt envelope', { schemaVersion: 2, generatedAt: 'not-a-timestamp', tasks: [] }],
+    ['a non-string generatedAt', { schemaVersion: 2, generatedAt: 0, tasks: [] }],
     ['a corrupt entry', { schemaVersion: 2, generatedAt: '2026-07-30T00:00:00.000Z', tasks: [{ ...validIndexEntry(), updatedAt: 'invalid' }] }],
+    ['a non-string entry updatedAt', { schemaVersion: 2, generatedAt: '2026-07-30T00:00:00.000Z', tasks: [{ ...validIndexEntry(), updatedAt: ['2026-07-30T00:00:00.000Z'] }] }],
     ['a duplicate entry', { schemaVersion: 2, generatedAt: '2026-07-30T00:00:00.000Z', tasks: [validIndexEntry(), validIndexEntry()] }],
   ])('fails graph readiness for %s', async (_label, index) => {
     const { paths, loaded } = createState();

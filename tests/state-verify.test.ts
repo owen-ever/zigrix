@@ -19,7 +19,7 @@ import {
 import type { AuditPrincipal, CommitResult, TaskAuditEvent, TaskCommandName, TaskMetadataV2 } from '../src/state/task-model.js';
 import { resolvePaths, type ZigrixPaths } from '../src/state/paths.js';
 import { digestValue } from '../src/state/task-store.js';
-import { verifyState } from '../src/state/verify.js';
+import { validateTaskIndex, verifyState } from '../src/state/verify.js';
 
 function makeTempPaths() {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'zigrix-state-'));
@@ -191,6 +191,16 @@ function createReportedFixture(paths: ZigrixPaths, taskId: string): TaskMetadata
 }
 
 describe('state verification', () => {
+  it.each([
+    ['generatedAt', { schemaVersion: 2, generatedAt: 0, tasks: [] }],
+    ['updatedAt', {
+      schemaVersion: 2,
+      generatedAt: '2026-07-30T00:00:00.000Z',
+      tasks: [{ schemaVersion: 2, taskId: 'TASK-20260730-001', revision: 0, title: 'Task', status: 'OPEN', updatedAt: ['2026-07-30T00:00:00.000Z'] }],
+    }],
+  ])('rejects a non-string index %s timestamp', (_field, index) => {
+    expect(validateTaskIndex(index).ok).toBe(false);
+  });
   it('passes for a consistent reported task produced only by typed commands', () => {
     const paths = makeTempPaths();
     const task = createReportedFixture(paths, 'TASK-20260713-301');

@@ -305,6 +305,16 @@ describe('createZigrixStore: task room signature', () => {
     ] });
     expect(await store.getTaskRoomSignature('TASK-1')).not.toBe(first);
   });
+  it('rejects a room-list row for a different selected task', async () => {
+    supervisorMock.client.listRooms.mockResolvedValue({ generatedAt: '2026-01-01T00:00:00.000Z', truncated: false, rows: [
+      { roomId: 'room-foreign', taskId: 'TASK-2', leaseEpoch: 1, eventCount: 1, steerCount: 0 },
+    ] });
+
+    const { createZigrixStore } = await import('../dashboard/src/lib/zigrix-store.js');
+    const store = createZigrixStore({ zigrixHome: tmpZigrixHome });
+
+    await expect(store.getTaskRoomSignature('TASK-1')).rejects.toMatchObject({ code: 'supervisor_identity_mismatch' });
+  });
 
   it('returns a stable empty signature when the task has no rooms', async () => {
     supervisorMock.client.listRooms.mockResolvedValue({ generatedAt: '2026-01-01T00:00:00.000Z', truncated: false, rows: [] });

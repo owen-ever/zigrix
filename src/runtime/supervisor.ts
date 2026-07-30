@@ -398,20 +398,35 @@ function listRooms(
       truncated = true;
       break;
     }
-    let row: RoomListRow;
+    let row: RoomListRow | undefined;
+    let manifest: RoomManifest | undefined;
     try {
-      const manifest = readRoomManifest(paths.baseDir, roomId, ROOM_SUMMARY_MAX_MANIFEST_BYTES);
+      manifest = readRoomManifest(paths.baseDir, roomId, ROOM_SUMMARY_MAX_MANIFEST_BYTES);
+    } catch (error) {
+      // A scoped query cannot tell whether an unreadable room belongs to the requested
+      // task, so it reports incompleteness rather than silently shortening the list.
+      if (input.taskId !== undefined) {
+        truncated = true;
+        continue;
+      }
+      row = roomListDiagnostic(roomId, roomManifestDiagnostic(error));
+    }
+    if (row === undefined) {
       if (!manifest) {
-        if (input.taskId !== undefined) continue;
+        if (input.taskId !== undefined) {
+          truncated = true;
+          continue;
+        }
         row = roomListDiagnostic(roomId, 'manifest_invalid');
       } else if (input.taskId !== undefined && manifest.taskId !== input.taskId) {
         continue;
       } else {
-        row = roomListRow(paths, sessions, scheduler, scheduledRecipients, manifest);
+        try {
+          row = roomListRow(paths, sessions, scheduler, scheduledRecipients, manifest);
+        } catch (error) {
+          row = roomListDiagnostic(roomId, roomManifestDiagnostic(error));
+        }
       }
-    } catch (error) {
-      if (input.taskId !== undefined && roomManifestDiagnostic(error) === 'manifest_invalid') continue;
-      row = roomListDiagnostic(roomId, roomManifestDiagnostic(error));
     }
     const rowBytes = Buffer.byteLength(JSON.stringify(row), 'utf8');
     const responseBytes = Buffer.byteLength(JSON.stringify({ generatedAt, rows: [...rows, row], truncated: true }), 'utf8');

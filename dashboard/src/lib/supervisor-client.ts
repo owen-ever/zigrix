@@ -84,20 +84,36 @@ function isPositiveSafeInteger(value: unknown): value is number {
 function isNonNegativeSafeInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
+const ROOM_EVENT_PHASES = new Set([
+  'ROOM_CREATED', 'ROOM_ADOPTED', 'ROOM_BLOCKED', 'ORCHESTRATOR_SESSION', 'TASK_BOUND',
+  'TASK_STARTED', 'WORKER_PREPARED', 'WORKER_SPAWNED', 'WORKER_REGISTERED',
+  'UNIT_SUBMITTED', 'UNIT_APPROVED', 'TASK_FINALIZED', 'TASK_REPORTED',
+  'DELIVERY_UNKNOWN', 'ROOM_FAILED',
+]);
+
+type RoomProjectionIdentity = {
+  roomId: string;
+  taskId?: string;
+  leaseEpoch?: number;
+};
 
 function invalidResult(method: string): never {
   throw new SupervisorClientError('protocol', `Native supervisor ${method} response is invalid`);
 }
 
-function parseRoomProjection(value: unknown): RoomProjectionData {
+function parseRoomProjection(value: unknown, expected?: RoomProjectionIdentity): RoomProjectionData {
   if (!isRecord(value) || !hasOnlyKeys(value, ['roomId', 'taskId', 'leaseEpoch', 'events', 'blocked', 'steers']) ||
       typeof value.roomId !== 'string' || typeof value.taskId !== 'string' || !isPositiveSafeInteger(value.leaseEpoch) ||
-      !Array.isArray(value.events) || !Array.isArray(value.steers)) invalidResult('room projection');
+      !Array.isArray(value.events) || !Array.isArray(value.steers) ||
+      (expected !== undefined && (value.roomId !== expected.roomId ||
+        (expected.taskId !== undefined && value.taskId !== expected.taskId) ||
+        (expected.leaseEpoch !== undefined && value.leaseEpoch !== expected.leaseEpoch)))) invalidResult('room projection');
 
   const events = value.events.map((event) => {
     if (!isRecord(event) || !hasOnlyKeys(event, ['roomId', 'taskId', 'seq', 'leaseEpoch', 'phase', 'timestamp']) ||
-        typeof event.roomId !== 'string' || typeof event.taskId !== 'string' || !isPositiveSafeInteger(event.seq) ||
-        !isPositiveSafeInteger(event.leaseEpoch) || typeof event.phase !== 'string' || !isTimestamp(event.timestamp)) {
+        event.roomId !== value.roomId || event.taskId !== value.taskId || !isPositiveSafeInteger(event.seq) ||
+        event.leaseEpoch !== value.leaseEpoch || typeof event.phase !== 'string' || !ROOM_EVENT_PHASES.has(event.phase) ||
+        !isTimestamp(event.timestamp)) {
       invalidResult('room projection');
     }
     return event as RoomProjectionData['events'][number];
@@ -116,7 +132,7 @@ function parseRoomProjection(value: unknown): RoomProjectionData {
 
   const steers = value.steers.map((steer) => {
     if (!isRecord(steer) || !hasOnlyKeys(steer, ['roomId', 'steerId', 'seq', 'status', 'transport', 'recipient', 'kind', 'in_flight', 'assumed', 'diagnostic']) ||
-        typeof steer.roomId !== 'string' || typeof steer.steerId !== 'string' || !isPositiveSafeInteger(steer.seq) ||
+        steer.roomId !== value.roomId || typeof steer.steerId !== 'string' || !isPositiveSafeInteger(steer.seq) ||
         (steer.status !== 'queued' && steer.status !== 'delivered' && steer.status !== 'consumed' && steer.status !== 'diagnostic') ||
         (steer.transport !== 'codex' && steer.transport !== 'claude') || typeof steer.recipient !== 'string' ||
         (steer.kind !== 'input' && steer.kind !== 'interrupt') ||
@@ -131,9 +147,9 @@ function parseRoomProjection(value: unknown): RoomProjectionData {
   return { roomId: value.roomId, taskId: value.taskId, leaseEpoch: value.leaseEpoch, events, blocked, steers };
 }
 
-function parseRoomSteerResult(value: unknown): NativeRoomSteerResult {
+function parseRoomSteerResult(value: unknown, expected: RoomProjectionIdentity): NativeRoomSteerResult {
   if (!isRecord(value) || !hasOnlyKeys(value, ['projection'])) invalidResult('room.steer');
-  return { projection: parseRoomProjection(value.projection) };
+  return { projection: parseRoomProjection(value.projection, expected) };
 }
 
 function parseRoomListRow(value: unknown): NativeRoomListRow | null {
@@ -207,7 +223,7 @@ async function callAuthenticatedSupervisor(method: 'room.project' | 'room.list' 
 
 export const supervisorClient = {
   async projectRoom(input: { roomId: string }): Promise<RoomProjectionData> {
-    return parseRoomProjection(await callAuthenticatedSupervisor('room.project', input));
+    return parseRoomProjection(await callAuthenticatedSupervisor('room.project', input), input);
   },
   async listRoomsSummary(input: { taskId?: string; limit?: number } = {}): Promise<NativeRoomListResult> {
     const result = await callAuthenticatedSupervisor('room.list', input);
@@ -228,6 +244,9 @@ export const supervisorClient = {
     return this.listRoomsSummary(input);
   },
   async steerRoom(input: NativeRoomSteerRequest): Promise<NativeRoomSteerResult> {
-    return parseRoomSteerResult(await callAuthenticatedSupervisor('room.steer', input));
+    return parseRoomSteerResult(
+      await callAuthenticatedSupervisor('room.steer', input),
+      { roomId: input.roomId, taskId: input.taskId, leaseEpoch: input.leaseEpoch },
+    );
   },
 };

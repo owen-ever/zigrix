@@ -106,6 +106,20 @@ describe('dashboard supervisor client', () => {
     expect(server.requests[0]).toMatchObject({ method: 'hello', token: '' });
     expect(server.requests[1]).toEqual(expect.objectContaining({ method: 'room.project', token, params: { roomId: 'room-1' } }));
   });
+  it.each([
+    ['returns a projection for a different requested room', { ...validRoomProjection(), roomId: 'room-2' }],
+    ['contains an event for another room', { ...validRoomProjection(), events: [{ roomId: 'room-2', taskId: 'task-1', seq: 1, leaseEpoch: 1, phase: 'ROOM_CREATED', timestamp: '2026-07-30T00:00:00.000Z' }] }],
+    ['contains an out-of-enum event phase', { ...validRoomProjection(), events: [{ roomId: 'room-1', taskId: 'task-1', seq: 1, leaseEpoch: 1, phase: 'UNKNOWN', timestamp: '2026-07-30T00:00:00.000Z' }] }],
+    ['contains a steer for another room', { ...validRoomProjection(), steers: [{ roomId: 'room-2', steerId: 'steer-1', seq: 1, status: 'delivered', transport: 'codex', recipient: 'codex:primary', kind: 'interrupt' }] }],
+  ])('rejects a projection that %s', async (_description, projection) => {
+    const token = 'a'.repeat(64);
+    const server = await startServer((request) => request.method === 'hello'
+      ? { id: request.id, ok: true, result: { nonce: request.params.nonce, proof: proof(token, request.params.nonce) } }
+      : { id: request.id, ok: true, result: projection });
+    configure(server.socketPath, token);
+
+    await expect(supervisorClient.projectRoom({ roomId: 'room-1' })).rejects.toMatchObject<Partial<SupervisorClientError>>({ code: 'protocol' });
+  });
   it('parses fully populated room list summaries and keeps the rows shape consumed by zigrix-store', async () => {
     const token = 'c'.repeat(64);
     const rooms = [validRoomRow()];

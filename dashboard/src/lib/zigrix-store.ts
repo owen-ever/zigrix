@@ -10,6 +10,8 @@ import {
 } from './zigrix-config';
 import { supervisorClient } from './supervisor-client';
 import type { ZigrixRoomConversationData } from '@/types/dashboard';
+import { validateTaskIndex } from '../../../src/state/verify.js';
+import type { TaskIndex } from '../../../src/state/task-audit.js';
 
 
 type ZigrixConfigSnapshot = {
@@ -388,68 +390,46 @@ function resolveTaskDisplayFields(
 
 // ─── Index ───────────────────────────────────────────────────────────────────
 
-function readIndex(filePath: string): LooseRecord {
-  let raw: string;
+function readIndex(filePath: string): TaskIndex {
+  let raw: unknown;
   try {
-    raw = fs.readFileSync(filePath, 'utf-8');
+    raw = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as unknown;
   } catch (error) {
-    if (isEnoent(error)) return {};
+    if (isEnoent(error)) {
+      return { schemaVersion: 2, generatedAt: new Date(0).toISOString(), tasks: [] };
+    }
     throw error;
   }
-  const index = JSON.parse(raw) as unknown;
-  if (!isObject(index)) throw new Error(`Invalid task index envelope: ${filePath}`);
-  if (index.schemaVersion === 2) {
-    if (!Array.isArray(index.tasks)) throw new Error(`Invalid task index envelope: ${filePath}`);
-    return index;
+  const validation = validateTaskIndex(raw);
+  if (!validation.ok || !validation.index) {
+    throw new Error(`Invalid task index envelope: ${filePath}: ${validation.issues.join('; ')}`);
   }
-  if (!isObject(index.statusBuckets) || !isObject(index.activeTasks) || !Array.isArray(index.recentEvents)) {
-    throw new Error(`Invalid task index envelope: ${filePath}`);
-  }
-  return index;
+  return validation.index;
 }
 
-function normalizeIndex(index: LooseRecord = {}): {
+function normalizeIndex(index: TaskIndex): {
   updatedAt: string | null;
   statusBuckets: Record<string, unknown[]>;
   activeTasks: LooseRecord;
   recentEvents: unknown[];
 } {
-  const baseBuckets: Record<string, unknown[]> = {
+  const statusBuckets: Record<string, unknown[]> = {
     OPEN: [],
     IN_PROGRESS: [],
     BLOCKED: [],
     DONE_PENDING_REPORT: [],
     REPORTED: [],
   };
-  if (index.schemaVersion === 2 && Array.isArray(index.tasks)) {
-    const tasks = index.tasks.filter((item): item is LooseRecord => isObject(item));
-    const statusBuckets: Record<string, unknown[]> = { ...baseBuckets };
-    const activeTasks: LooseRecord = {};
-    for (const task of tasks) {
-      const taskId = toNonEmptyString(task.taskId);
-      const status = toNonEmptyString(task.status);
-      if (!taskId || !status) continue;
-      (statusBuckets[status] ??= []).push(task);
-      if (status !== 'REPORTED') activeTasks[taskId] = task;
-    }
-    return {
-      updatedAt: toNonEmptyString(index.generatedAt),
-      statusBuckets,
-      activeTasks,
-      recentEvents: [],
-    };
-  }
-
-  const rawBuckets = isObject(index.statusBuckets) ? index.statusBuckets : {};
-  const statusBuckets: Record<string, unknown[]> = { ...baseBuckets };
-  for (const [key, value] of Object.entries(rawBuckets)) {
-    statusBuckets[key] = Array.isArray(value) ? value : [];
+  const activeTasks: LooseRecord = {};
+  for (const task of index.tasks) {
+    statusBuckets[task.status].push(task);
+    if (task.status !== 'REPORTED') activeTasks[task.taskId] = task;
   }
   return {
-    updatedAt: typeof index.updatedAt === 'string' ? index.updatedAt : null,
+    updatedAt: index.generatedAt,
     statusBuckets,
-    activeTasks: isObject(index.activeTasks) ? index.activeTasks : {},
-    recentEvents: Array.isArray(index.recentEvents) ? index.recentEvents : [],
+    activeTasks,
+    recentEvents: [],
   };
 }
 
@@ -976,11 +956,17 @@ export function createZigrixStore(options?: {
     if (roomSummary.truncated) {
       throw createStoreError('supervisor_truncated', 'Native supervisor room.list response was truncated');
     }
-    const rooms = await Promise.all(
-      roomSummary.rows
-        .sort((a, b) => a.roomId.localeCompare(b.roomId))
-        .map(({ roomId }) => supervisorClient.projectRoom({ roomId })),
-    );
+    const rows = roomSummary.rows.sort((a, b) => a.roomId.localeCompare(b.roomId));
+    if (rows.some((row) => row.taskId !== taskId)) {
+      throw createStoreError('supervisor_identity_mismatch', 'Native supervisor room.list returned a room for a different task');
+    }
+    const rooms = await Promise.all(rows.map(async (row) => {
+      const projection = await supervisorClient.projectRoom({ roomId: row.roomId });
+      if (projection.roomId !== row.roomId || projection.taskId !== row.taskId || projection.taskId !== taskId) {
+        throw createStoreError('supervisor_identity_mismatch', 'Native supervisor room projection identity does not match room.list');
+      }
+      return projection;
+    }));
 
     return {
       generatedAt: new Date().toISOString(),
@@ -994,8 +980,11 @@ export function createZigrixStore(options?: {
     if (roomSummary.truncated) {
       throw createStoreError('supervisor_truncated', 'Native supervisor room.list response was truncated');
     }
-    return roomSummary.rows
-      .sort((a, b) => a.roomId.localeCompare(b.roomId))
+    const rows = roomSummary.rows.sort((a, b) => a.roomId.localeCompare(b.roomId));
+    if (rows.some((row) => row.taskId !== taskId)) {
+      throw createStoreError('supervisor_identity_mismatch', 'Native supervisor room.list returned a room for a different task');
+    }
+    return rows
       .map(({ roomId, leaseEpoch, eventCount, steerCount }) =>
         `${roomId}:${leaseEpoch}:${eventCount}:${steerCount}`)
       .join('|');

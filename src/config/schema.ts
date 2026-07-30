@@ -5,29 +5,15 @@ import { z } from 'zod';
 import { STANDARD_AGENT_ROLES, normalizeAgentRole } from '../agents/roles.js';
 
 const pathSchema = z.string().min(1);
-const gitRefSchema = z
-  .string()
-  .min(1)
-  .max(255)
-  .superRefine((value, ctx) => {
-    if (
-      value === '@' ||
-      value.endsWith('.') ||
-      value.startsWith('/') ||
-      value.endsWith('/') ||
-      value.includes('..') ||
-      value.includes('@{') ||
-      value.includes('//') ||
-      /[ ~^:?*[\\]/.test(value) ||
-      [...value].some((character) => {
-        const code = character.codePointAt(0) ?? 0;
-        return code <= 0x1f || code === 0x7f;
-      }) ||
-      value.split('/').some((component) => component.startsWith('.') || component.endsWith('.lock'))
-    ) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'must be a valid Git ref' });
-    }
-  });
+// One pattern is the single source of truth for both the runtime validator and the
+// published JSON Schema, so the control-character exclusion must live inside the
+// pattern itself — expressing it as a separate code-point scan would make the
+// published contract accept refs the runtime rejects.
+const gitRefPattern =
+  // eslint-disable-next-line no-control-regex -- deliberate: Git refs forbid control characters
+  /^(?!@$)(?!\/)(?!.*\/$)(?!.*(?:^|\/)\.)(?!.*(?:^|\/)[^/]*\.(?:\/|$))(?!.*(?:^|\/)[^/]*\.lock(?:\/|$))(?!.*\.\.)(?!.*@\{)(?!.*\/\/)(?!.*[ ~^:?*[\]\\\x00-\x1f\x7f]).+$/;
+
+const gitRefSchema = z.string().min(1).max(255).regex(gitRefPattern, 'must be a valid Git ref');
 
 export const STANDARD_SCALES = ['simple', 'normal', 'risky', 'large'] as const;
 

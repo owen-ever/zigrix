@@ -42,10 +42,9 @@ function createHome(): TestHome {
   );
 
   fs.writeFileSync(path.join(zigrixHome, 'index.json'), JSON.stringify({
-    updatedAt: '2026-01-01T00:00:00.000Z',
-    activeTasks: {},
-    statusBuckets: {},
-    recentEvents: [],
+    schemaVersion: 2,
+    generatedAt: '2026-01-01T00:00:00.000Z',
+    tasks: [],
   }));
   fs.writeFileSync(path.join(zigrixHome, 'tasks.jsonl'), '');
 

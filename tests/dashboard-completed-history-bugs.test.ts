@@ -121,6 +121,24 @@ describe('dashboard completed-task behavior regressions', () => {
     expect(signature).toBe('room-a:1:1:0|room-b:1:1:0');
     expect(supervisor.client.projectRoom).toHaveBeenCalledTimes(2);
   });
+  it('rejects a room projection that does not match the selected task and room-list row', async () => {
+    const taskId = 'DEV-TEST-IDENTITY';
+    supervisor.client.listRooms.mockResolvedValue({ generatedAt: '2026-01-01T00:00:00.000Z', truncated: false, rows: [
+      { roomId: 'room-1', taskId, leaseEpoch: 1, eventCount: 1, steerCount: 0 },
+    ] });
+    supervisor.client.projectRoom.mockResolvedValue({
+      roomId: 'room-2',
+      taskId: 'OTHER-TASK',
+      leaseEpoch: 1,
+      events: [],
+      steers: [],
+    });
+
+    const { createZigrixStore } = await import('../dashboard/src/lib/zigrix-store.js');
+    const store = createZigrixStore({ zigrixHome: home.zigrixHome });
+
+    await expect(store.loadTaskConversation(taskId)).rejects.toMatchObject({ code: 'supervisor_identity_mismatch' });
+  });
 
   it('propagates completed task title from history/meta into dashboard list mapping', async () => {
     const taskId = 'DEV-TEST-002';
@@ -392,8 +410,28 @@ describe('dashboard completed-task behavior regressions', () => {
     );
   });
 
-  it('surfaces invalid index envelopes instead of treating them as empty', async () => {
-    fs.writeFileSync(path.join(home.zigrixHome, 'index.json'), '{}');
+  it.each([
+    ['an invalid envelope', {}],
+    ['a malformed task entry', {
+      schemaVersion: 2,
+      generatedAt: '2026-03-25T00:00:00.000Z',
+      tasks: [{ taskId: 'DEV-TEST-INDEX', schemaVersion: 2, revision: 0, title: '', status: 'OPEN', updatedAt: '2026-03-25T00:00:00.000Z' }],
+    }],
+    ['a duplicate task entry', {
+      schemaVersion: 2,
+      generatedAt: '2026-03-25T00:00:00.000Z',
+      tasks: [
+        { taskId: 'DEV-TEST-INDEX', schemaVersion: 2, revision: 0, title: 'Indexed task', status: 'OPEN', updatedAt: '2026-03-25T00:00:00.000Z' },
+        { taskId: 'DEV-TEST-INDEX', schemaVersion: 2, revision: 1, title: 'Indexed task', status: 'REPORTED', updatedAt: '2026-03-25T01:00:00.000Z' },
+      ],
+    }],
+    ['an out-of-enum status', {
+      schemaVersion: 2,
+      generatedAt: '2026-03-25T00:00:00.000Z',
+      tasks: [{ taskId: 'DEV-TEST-INDEX', schemaVersion: 2, revision: 0, title: 'Indexed task', status: 'UNKNOWN', updatedAt: '2026-03-25T00:00:00.000Z' }],
+    }],
+  ])('surfaces %s instead of treating the index as empty', async (_description, index) => {
+    fs.writeFileSync(path.join(home.zigrixHome, 'index.json'), JSON.stringify(index));
     const { createZigrixStore } = await import('../dashboard/src/lib/zigrix-store.js');
 
     expect(() => createZigrixStore({ zigrixHome: home.zigrixHome }).loadOverview()).toThrow(

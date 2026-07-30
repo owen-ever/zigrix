@@ -89,11 +89,12 @@ describe('room.list summary', () => {
     expect(directoryBytes(paths.baseDir)).toEqual(before);
 
     const filtered = await callSupervisorIpc(supervisor.socketPath, token, 'room.list', { taskId: 'TASK-A' }) as { rows: Array<{ roomId: string }>; truncated: boolean };
-    expect(filtered).toMatchObject({ rows: [{ roomId: 'room-a' }], truncated: false });
+    expect(filtered).toMatchObject({ truncated: true });
+    expect(filtered.rows.map((row) => row.roomId)).toEqual(['room-a']);
     const bounded = await callSupervisorIpc(supervisor.socketPath, token, 'room.list', { limit: 1 }) as { rows: unknown[]; truncated: boolean };
     expect(bounded.rows).toHaveLength(1);
     expect(bounded.truncated).toBe(true);
-    await expect(callSupervisorIpc(supervisor.socketPath, token, 'room.list', { taskId: 'MISSING' })).resolves.toMatchObject({ rows: [], truncated: false });
+    await expect(callSupervisorIpc(supervisor.socketPath, token, 'room.list', { taskId: 'MISSING' })).resolves.toMatchObject({ rows: [], truncated: true });
     await supervisor.close();
   });
   it('bounds oversized rows and classifies unreadable event logs', () => {
