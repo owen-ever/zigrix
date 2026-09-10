@@ -29,6 +29,7 @@ htmlcov/
 build/
 dist/
 node_modules/
+*.tsbuildinfo
 
 # Dashboard build artifacts (generated during npm pack)
 dist/dashboard/
@@ -47,6 +48,8 @@ pip-wheel-metadata/
 # Project runtime state
 .zigrix/
 .gjc/
+.omo/
+.omx/
 logs/
 .tmp/
 .scratch/

@@ -1,5 +1,19 @@
 <h1 align="center">Zigrix</h1>
 
+## Project status: development concluded
+
+Development concluded on September 10, 2026. Improvements in AI model capabilities
+removed the motivation for continuing Zigrix as a separate orchestration project.
+This repository is preserved as a record of the work, not an actively maintained
+product.
+
+The source, tests, design documents, and Git history remain available.
+See [CHANGELOG.md](CHANGELOG.md) for release history,
+[ROADMAP.md](ROADMAP.md) for the historical roadmap, and
+[docs/architecture.md](docs/architecture.md) for the implementation architecture.
+The usage, support, and release documentation below describes the last development
+state; it is not a commitment to future compatibility, fixes, or releases.
+
 <p align="center">
   <strong>Standalone multi-project orchestration CLI for native provider sessions.</strong>
 </p>

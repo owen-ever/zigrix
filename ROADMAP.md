@@ -1,8 +1,13 @@
 # Zigrix Roadmap
 
+> 2026-09-10: AI 모델 성능 향상으로 프로젝트를 계속 추진할 이유가 사라져 개발을 종료했다.
+> 아래 로드맵은 작업 히스토리로 보존하며, 향후 구현이나 출시 계획을 의미하지 않는다.
+> 소스·테스트·설계 문서와 Git 이력은 그대로 남긴다.
+
 이 문서는 Zigrix를 **10점짜리 오픈소스 CLI**로 만들기 위한 상위 로드맵이다.
 
 현재 판단:
+
 - 조사 품질: 높음
 - 방향성: 대체로 맞음
 - 실제 공개 준비도: 낮음
@@ -36,6 +41,7 @@ Zigrix는 아래 조건을 만족할 때 `10/10 open-source CLI`로 본다.
 - Phase H: v1.0 release
 
 세부 계획은 아래 문서 참조:
+
 - `docs/node-configurable-platform-plan-2026-03-13.md`
 - `docs/node-architecture.md`
 - `docs/config-schema.md`
@@ -44,5 +50,6 @@ Zigrix는 아래 조건을 만족할 때 `10/10 open-source CLI`로 본다.
 - `docs/implementation-bootstrap-node.md`
 
 구조 원칙:
+
 - repository root = **Node/TypeScript main implementation**
 - repository root = **single supported Node/TypeScript implementation**
