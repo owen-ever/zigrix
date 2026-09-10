@@ -28,7 +28,7 @@ htmlcov/
 # Build artifacts
 build/
 dist/
-node_modules/
+node_modules
 
 # Dashboard build artifacts (generated during npm pack)
 dist/dashboard/
@@ -49,6 +49,10 @@ pip-wheel-metadata/
 logs/
 .tmp/
 .scratch/
+
+# AI tool session history
+.omo/
+.gjc/
 
 # Release / local packaging artifacts
 artifacts/
