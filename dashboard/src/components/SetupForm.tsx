@@ -1,21 +1,30 @@
 'use client';
 
 import { useState } from 'react';
+import { useLocale } from '@/i18n/LocaleProvider';
+import { authFormErrorFromPayload, describeAuthError, type AuthFormError } from '@/lib/auth-errors';
+import { LocaleSwitcher } from './LocaleSwitcher';
 import styles from './AuthForm.module.css';
 
+type SetupError =
+  | { stage: 'mismatch' }
+  | { stage: 'setup'; error: AuthFormError }
+  | { stage: 'login'; error: AuthFormError };
+
 export function SetupForm() {
+  const { t } = useLocale();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [passwordConfirm, setPasswordConfirm] = useState('');
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<SetupError | null>(null);
 
   const onSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     setError(null);
 
     if (password !== passwordConfirm) {
-      setError('비밀번호 확인이 일치하지 않습니다.');
+      setError({ stage: 'mismatch' });
       return;
     }
 
@@ -27,9 +36,10 @@ export function SetupForm() {
         body: JSON.stringify({ username, password }),
       });
 
-      const setupPayload = (await setupResponse.json().catch(() => ({}))) as { error?: string };
+      const setupPayload: unknown = await setupResponse.json().catch(() => ({}));
       if (!setupResponse.ok) {
-        throw new Error(setupPayload.error || 'Setup 실패');
+        setError({ stage: 'setup', error: authFormErrorFromPayload(setupPayload) });
+        return;
       }
 
       const loginResponse = await fetch('/api/auth/login', {
@@ -38,47 +48,65 @@ export function SetupForm() {
         body: JSON.stringify({ username, password }),
       });
 
-      const loginPayload = (await loginResponse.json().catch(() => ({}))) as { error?: string };
+      const loginPayload: unknown = await loginResponse.json().catch(() => ({}));
       if (!loginResponse.ok) {
-        throw new Error(loginPayload.error || '자동 로그인 실패');
+        setError({ stage: 'login', error: authFormErrorFromPayload(loginPayload) });
+        return;
       }
 
       window.location.href = '/';
-    } catch (err) {
-      setError((err as Error).message || 'Setup 실패');
+    } catch {
+      setError({ stage: 'setup', error: { kind: 'generic', code: null } });
     } finally {
       setLoading(false);
     }
   };
 
+  const errorText = error === null
+    ? null
+    : error.stage === 'mismatch'
+      ? t('setup.passwordMismatch')
+      : describeAuthError(t, error.error, error.stage === 'login' ? 'setup.autoLoginFailed' : 'setup.failed');
+  const errorCode = error !== null && error.stage !== 'mismatch' && error.error.kind === 'generic'
+    ? error.error.code
+    : null;
+
   return (
     <main className={styles.page}>
       <section className={styles.card}>
-        <h1 className={styles.title}>Zigrix Setup</h1>
-        <p className={styles.desc}>최초 관리자 계정을 생성합니다.</p>
+        <div className={styles.cardHeading}>
+          <h1 className={styles.title}>{t('setup.title')}</h1>
+          <LocaleSwitcher />
+        </div>
+        <p className={styles.desc}>{t('setup.description')}</p>
 
         <form className={styles.form} onSubmit={onSubmit}>
           <label>
-            Username
-            <input value={username} onChange={(e) => setUsername(e.target.value)} required />
+            {t('auth.username')}
+            <input value={username} autoComplete="username" onChange={(e) => setUsername(e.target.value)} required />
           </label>
 
           <label>
-            Password (min 8)
-            <input type="password" minLength={8} value={password} onChange={(e) => setPassword(e.target.value)} required />
+            {t('setup.passwordMin')}
+            <input type="password" autoComplete="new-password" minLength={8} value={password} onChange={(e) => setPassword(e.target.value)} required />
           </label>
 
           <label>
-            Password 확인
-            <input type="password" minLength={8} value={passwordConfirm} onChange={(e) => setPasswordConfirm(e.target.value)} required />
+            {t('setup.passwordConfirm')}
+            <input type="password" autoComplete="new-password" minLength={8} value={passwordConfirm} onChange={(e) => setPasswordConfirm(e.target.value)} required />
           </label>
 
           <button type="submit" className={styles.submit} disabled={loading}>
-            {loading ? '생성 중...' : '관리자 계정 생성'}
+            {loading ? t('setup.submitting') : t('setup.submit')}
           </button>
         </form>
 
-        {error ? <p className={styles.error}>{error}</p> : null}
+        {errorText ? (
+          <p className={styles.error} role="alert">
+            {errorText}
+            {errorCode ? <> <code>{errorCode}</code></> : null}
+          </p>
+        ) : null}
       </section>
     </main>
   );

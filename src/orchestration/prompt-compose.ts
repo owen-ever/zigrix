@@ -23,14 +23,11 @@ const ROLE_RULE_FILE: Record<StandardAgentRole, string> = {
 const WORKER_COMMON_RULE_FILE = 'worker-common.md';
 
 function bundledRulesDir(): string {
-  return path.resolve(fileURLToPath(new URL('../../rules/defaults', import.meta.url)));
+  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../rules/defaults');
 }
 
 function firstReadableRulePath(paths: ZigrixPaths, fileName: string): string | null {
-  const candidates = [
-    path.join(paths.rulesDir, fileName),
-    path.join(bundledRulesDir(), fileName),
-  ];
+  const candidates = [path.join(paths.rulesDir, fileName), path.join(bundledRulesDir(), fileName)];
   for (const candidate of candidates) {
     if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
       return candidate;
@@ -59,15 +56,16 @@ function joinPromptBlocks(...blocks: Array<string | null | undefined>): string {
 }
 
 function renderRoleMap(task: ZigrixTask): string {
-  const entries = Object.entries(task.roleAgentMap ?? {}).filter(([, ids]) =>
-    Array.isArray(ids) && ids.length > 0,
+  const entries = Object.entries(task.roleAgentMap ?? {}).filter(
+    ([, ids]) => Array.isArray(ids) && ids.length > 0,
   );
   if (entries.length === 0) return '- (none)';
   return entries.map(([role, ids]) => `- ${role}: ${(ids as string[]).join(', ')}`).join('\n');
 }
 
 function resolveTaskRole(task: ZigrixTask, agentId: string): StandardAgentRole | null {
-  if (typeof task.orchestratorId === 'string' && task.orchestratorId === agentId) return 'orchestrator';
+  if (typeof task.orchestratorId === 'string' && task.orchestratorId === agentId)
+    return 'orchestrator';
   if (typeof task.qaAgentId === 'string' && task.qaAgentId === agentId) return 'qa';
 
   const roleMap = task.roleAgentMap;
@@ -178,7 +176,8 @@ export function composeWorkerPrompt(params: {
 }): { prompt: string; role: StandardAgentRole } {
   const role = resolveAgentRole(params.config, params.task, params.agentId);
   const roleRule = loadRuleText(params.paths, ROLE_RULE_FILE[role]);
-  const baseRule = role === 'orchestrator' ? '' : loadRuleText(params.paths, WORKER_COMMON_RULE_FILE);
+  const baseRule =
+    role === 'orchestrator' ? '' : loadRuleText(params.paths, WORKER_COMMON_RULE_FILE);
 
   const overlay = [
     `## Runtime Worker Overlay: ${params.task.taskId}`,

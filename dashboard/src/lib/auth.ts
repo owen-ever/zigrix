@@ -35,6 +35,7 @@ async function loadBcrypt(): Promise<BcryptLike> {
 export type AdminEntry = {
   username: string;
   passwordHash: string;
+  generation: number;
 };
 
 export type DashboardConfig = {
@@ -46,12 +47,14 @@ export type DashboardConfig = {
 
 export type SessionPayload = {
   sub: string;
+  generation: number;
   iat: number;
   exp: number;
 };
 
 export type VerifiedSession = {
   username: string;
+  generation: number;
   issuedAt: number;
   expiresAt: number;
 };
@@ -74,6 +77,27 @@ function getDashboardConfigPath(): string {
 }
 
 // ─── Config ──────────────────────────────────────────────────────────────────
+function adminGeneration(value: unknown): number | null {
+  if (value === undefined) return 1;
+  return Number.isSafeInteger(value) && (value as number) >= 1 ? (value as number) : null;
+}
+
+function parseAdminEntries(value: unknown): AdminEntry[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((candidate) => {
+    if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return [];
+    const entry = candidate as Record<string, unknown>;
+    const generation = adminGeneration(entry.generation);
+    if (
+      typeof entry.username !== 'string'
+      || typeof entry.passwordHash !== 'string'
+      || generation === null
+    ) {
+      return [];
+    }
+    return [{ username: entry.username, passwordHash: entry.passwordHash, generation }];
+  });
+}
 
 export function getDashboardConfig(): DashboardConfig {
   const configPath = getDashboardConfigPath();
@@ -85,7 +109,7 @@ export function getDashboardConfig(): DashboardConfig {
     }
     const obj = parsed as Record<string, unknown>;
     return {
-      admins: Array.isArray(obj.admins) ? (obj.admins as AdminEntry[]) : [],
+      admins: parseAdminEntries(obj.admins),
       sessionSecret: typeof obj.sessionSecret === 'string' ? obj.sessionSecret : '',
       corsOrigins: Array.isArray(obj.corsOrigins) ? (obj.corsOrigins as string[]) : [],
       createdAt: typeof obj.createdAt === 'string' ? obj.createdAt : '',
@@ -93,6 +117,11 @@ export function getDashboardConfig(): DashboardConfig {
   } catch {
     return { admins: [], sessionSecret: '', corsOrigins: [], createdAt: '' };
   }
+}
+export function isCurrentAdminSessionGeneration(username: string, generation: number): boolean {
+  if (!Number.isSafeInteger(generation) || generation < 1) return false;
+  const admin = getDashboardConfig().admins.find((entry) => entry.username === username);
+  return admin?.generation === generation;
 }
 
 export function isSetupRequired(): boolean {
@@ -106,7 +135,7 @@ export async function setupAdmin(username: string, password: string): Promise<vo
   const sessionSecret = crypto.randomBytes(64).toString('hex');
 
   const config: DashboardConfig = {
-    admins: [{ username, passwordHash }],
+    admins: [{ username, passwordHash, generation: 1 }],
     sessionSecret,
     corsOrigins: ['http://localhost:3000'],
     createdAt: new Date().toISOString(),
@@ -193,10 +222,15 @@ export async function createSession(username: string): Promise<string> {
   if (!secret) {
     throw new Error('Session secret not configured. Run setup first.');
   }
+  const admin = config.admins.find((entry) => entry.username === username);
+  if (!admin) {
+    throw new Error('Dashboard administrator is not configured.');
+  }
 
   const now = Math.floor(Date.now() / 1000);
   const payload: SessionPayload = {
     sub: username,
+    generation: admin.generation,
     iat: now,
     exp: now + SESSION_TTL_SECONDS,
   };
@@ -232,14 +266,24 @@ export async function verifySession(token: string | undefined): Promise<Verified
     return null;
   }
 
-  if (typeof payload.exp !== 'number' || typeof payload.iat !== 'number') return null;
+  if (
+    typeof payload.sub !== 'string'
+    || payload.sub.length === 0
+    || typeof payload.exp !== 'number'
+    || typeof payload.iat !== 'number'
+  ) return null;
+  const generation = adminGeneration(payload.generation);
+  if (generation === null) return null;
 
   const now = Math.floor(Date.now() / 1000);
   if (payload.exp <= now) return null;
   if (payload.iat > now + 60) return null;
+  const admin = config.admins.find((entry) => entry.username === payload.sub);
+  if (!admin || admin.generation !== generation) return null;
 
   return {
-    username: typeof payload.sub === 'string' ? payload.sub : '',
+    username: payload.sub,
+    generation,
     issuedAt: payload.iat,
     expiresAt: payload.exp,
   };

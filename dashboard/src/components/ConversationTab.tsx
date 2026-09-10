@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import type { ZigrixConversationData } from '@/types/dashboard';
+import { useLocale } from '@/i18n/LocaleProvider';
 import styles from './ConversationTab.module.css';
 
 type Props = {
@@ -54,6 +55,7 @@ function shouldShowPart(part: ContentPart, role: string | null, debug: boolean) 
 }
 
 export function ConversationTab({ selectedTaskId, conversation }: Props) {
+  const { t, formatTime } = useLocale();
   const [debug, setDebug] = useState(false);
   const listRef = useRef<HTMLDivElement | null>(null);
 
@@ -68,25 +70,25 @@ export function ConversationTab({ selectedTaskId, conversation }: Props) {
 
   const messages = useMemo(() => conversation?.stream || [], [conversation]);
 
-  if (!selectedTaskId) return <div className={styles.empty}>태스크를 선택해 주세요.</div>;
+  if (!selectedTaskId) return <div className={styles.empty}>{t('conversation.selectTask')}</div>;
 
   if (!conversation || conversation.taskId !== selectedTaskId) {
-    return <div className={styles.notice}>대화 내역을 불러오는 중...</div>;
+    return <div className={styles.notice}>{t('conversation.loading')}</div>;
   }
 
   if (!conversation.openclawAvailable) {
-    return <div className={styles.notice}>OpenClaw 연동 필요</div>;
+    return <div className={styles.notice}>{t('conversation.openclawRequired')}</div>;
   }
 
   return (
     <div className={styles.wrap}>
       <label className={styles.toggle}>
         <input type="checkbox" checked={debug} onChange={(e) => setDebug(e.target.checked)} />
-        <span>Debug</span>
+        <span>{t('conversation.debug')}</span>
       </label>
 
       <div ref={listRef} className={styles.list}>
-        {messages.length === 0 ? <div className={styles.notice}>대화 내역이 없습니다.</div> : null}
+        {messages.length === 0 ? <div className={styles.notice}>{t('conversation.empty')}</div> : null}
         {messages.map((msg, idx) => {
           const parts = asParts(msg.content, msg.toolName);
           const agentColor = hashColor(msg.agentId || msg.agentName || 'agent');
@@ -94,8 +96,8 @@ export function ConversationTab({ selectedTaskId, conversation }: Props) {
             <article key={`${msg.sessionKey}-${msg.timestamp || idx}`} className={styles.message}>
               <header className={styles.header}>
                 <span className={styles.agent} style={{ backgroundColor: agentColor }}>{msg.agentName || msg.agentId}</span>
-                <span className={styles.meta}>{msg.role || 'unknown'}</span>
-                <span className={styles.meta}>{msg.ts ? new Date(msg.ts).toLocaleTimeString('ko-KR') : '-'}</span>
+                <span className={styles.meta}>{msg.role || t('conversation.roleUnknown')}</span>
+                <span className={styles.meta} title={msg.ts || undefined}>{msg.ts ? formatTime(msg.ts) : '-'}</span>
               </header>
 
               <div className={styles.body}>
@@ -103,7 +105,7 @@ export function ConversationTab({ selectedTaskId, conversation }: Props) {
                   if (part.type === 'thinking') {
                     return (
                       <details key={pidx} className={styles.thinking}>
-                        <summary>thinking</summary>
+                        <summary>{t('conversation.thinking')}</summary>
                         <pre>{part.text}</pre>
                       </details>
                     );
@@ -112,7 +114,9 @@ export function ConversationTab({ selectedTaskId, conversation }: Props) {
                   if (part.type === 'toolCall' || part.type === 'toolResult') {
                     return (
                       <div key={pidx} className={styles.toolBox}>
-                        <span className={styles.toolName}>{part.type}: {part.toolName}</span>
+                        <span className={styles.toolName}>
+                          {t(part.type === 'toolCall' ? 'conversation.toolCall' : 'conversation.toolResult')}: {part.toolName}
+                        </span>
                         <pre>{part.text}</pre>
                       </div>
                     );

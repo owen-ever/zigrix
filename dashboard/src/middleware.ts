@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { translate } from '@/i18n/format';
+import { LOCALE_COOKIE_NAME, resolveLocale } from '@/i18n/locales';
 import { verifySession, SESSION_COOKIE_NAME, isSetupRequired } from '@/lib/auth';
 import { isLocalAccessRequest } from '@/lib/local-access';
 
@@ -32,9 +34,13 @@ export async function middleware(request: NextRequest): Promise<NextResponse> {
   // Before initial setup, block remote page access entirely.
   // Admin setup must happen from local/private network access.
   if (setupRequired && !localAccess && !pathname.startsWith('/api/')) {
-    return new NextResponse('Dashboard setup is allowed only from local/private network access.', {
+    const { locale } = resolveLocale({
+      cookie: request.cookies.get(LOCALE_COOKIE_NAME)?.value ?? null,
+      acceptLanguage: request.headers.get('accept-language'),
+    });
+    return new NextResponse(translate(locale, 'setup.remoteBlocked'), {
       status: 403,
-      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Language': locale },
     });
   }
 

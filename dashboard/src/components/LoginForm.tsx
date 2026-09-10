@@ -2,13 +2,17 @@
 
 import Link from 'next/link';
 import { useState } from 'react';
+import { useLocale } from '@/i18n/LocaleProvider';
+import { authFormErrorFromPayload, describeAuthError, type AuthFormError } from '@/lib/auth-errors';
+import { LocaleSwitcher } from './LocaleSwitcher';
 import styles from './AuthForm.module.css';
 
 export function LoginForm() {
+  const { t } = useLocale();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<AuthFormError | null>(null);
   const [showSetupLink, setShowSetupLink] = useState(false);
 
   const onSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
@@ -24,18 +28,20 @@ export function LoginForm() {
         body: JSON.stringify({ username, password }),
       });
 
-      const payload = (await response.json().catch(() => ({}))) as { error?: string };
+      const payload: unknown = await response.json().catch(() => ({}));
 
       if (!response.ok) {
-        if (response.status === 403 && payload.error === 'Setup required') {
+        const formError = authFormErrorFromPayload(payload);
+        if (formError.kind === 'code' && formError.code === 'setup_required') {
           setShowSetupLink(true);
         }
-        throw new Error(payload.error || '로그인 실패');
+        setError(formError);
+        return;
       }
 
       window.location.href = '/';
-    } catch (err) {
-      setError((err as Error).message || '로그인 실패');
+    } catch {
+      setError({ kind: 'generic', code: null });
     } finally {
       setLoading(false);
     }
@@ -44,29 +50,37 @@ export function LoginForm() {
   return (
     <main className={styles.page}>
       <section className={styles.card}>
-        <h1 className={styles.title}>Zigrix Login</h1>
-        <p className={styles.desc}>관리자 계정으로 로그인하세요.</p>
+        <div className={styles.cardHeading}>
+          <h1 className={styles.title}>{t('login.title')}</h1>
+          <LocaleSwitcher />
+        </div>
+        <p className={styles.desc}>{t('login.description')}</p>
 
         <form className={styles.form} onSubmit={onSubmit}>
           <label>
-            Username
-            <input value={username} onChange={(e) => setUsername(e.target.value)} required />
+            {t('auth.username')}
+            <input value={username} autoComplete="username" onChange={(e) => setUsername(e.target.value)} required />
           </label>
 
           <label>
-            Password
-            <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} required />
+            {t('auth.password')}
+            <input type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required />
           </label>
 
           <button type="submit" className={styles.submit} disabled={loading}>
-            {loading ? '로그인 중...' : '로그인'}
+            {loading ? t('login.submitting') : t('login.submit')}
           </button>
         </form>
 
-        {error ? <p className={styles.error}>{error}</p> : null}
+        {error ? (
+          <p className={styles.error} role="alert">
+            {describeAuthError(t, error, 'login.failed')}
+            {error.kind === 'generic' && error.code ? <> <code>{error.code}</code></> : null}
+          </p>
+        ) : null}
         {showSetupLink ? (
           <Link href="/setup" className={styles.link}>
-            최초 설정으로 이동 (/setup)
+            {t('login.setupLink')}
           </Link>
         ) : null}
       </section>

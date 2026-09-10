@@ -2,6 +2,8 @@
 
 import { useMemo, useState } from 'react';
 import type { TaskListItem } from '@/types/dashboard';
+import { useLocale } from '@/i18n/LocaleProvider';
+import type { MessageKey } from '@/i18n/messages';
 import { StatusBadge } from './StatusBadge';
 import { ScaleBadge } from './ScaleBadge';
 import { RelativeTime } from './RelativeTime';
@@ -17,9 +19,11 @@ type Props = {
 };
 
 const FILTERS: StatusFilter[] = ['ALL', 'OPEN', 'IN_PROGRESS', 'BLOCKED', 'DONE_PENDING_REPORT', 'REPORTED'];
+const SORT_MODES: SortMode[] = ['newest', 'oldest', 'taskId'];
 const PAGE_SIZE = 12;
 
 export function TaskList({ tasks, selectedTaskId, onSelectTask }: Props) {
+  const { t } = useLocale();
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('ALL');
   const [search, setSearch] = useState('');
   const [sort, setSort] = useState<SortMode>('newest');
@@ -50,25 +54,29 @@ export function TaskList({ tasks, selectedTaskId, onSelectTask }: Props) {
   return (
     <section className={styles.wrap}>
       <div className={styles.filters}>
-        <div className={styles.tabs}>
+        <div className={styles.tabs} role="group" aria-label={t('taskList.filterLabel')}>
           {FILTERS.map((filter) => (
             <button
               key={filter}
               type="button"
               className={`${styles.tab} ${statusFilter === filter ? styles.tabActive : ''}`}
+              aria-pressed={statusFilter === filter}
+              title={filter}
+              data-status-filter={filter}
               onClick={() => {
                 setStatusFilter(filter);
                 setPage(1);
               }}
             >
-              {filter}
+              {t(`status.${filter}` as MessageKey)}
             </button>
           ))}
         </div>
 
         <input
           className={styles.input}
-          placeholder="taskId / title / actor 검색"
+          aria-label={t('taskList.searchLabel')}
+          placeholder={t('taskList.searchPlaceholder')}
           value={search}
           onChange={(e) => {
             setSearch(e.target.value);
@@ -78,35 +86,38 @@ export function TaskList({ tasks, selectedTaskId, onSelectTask }: Props) {
 
         <select
           className={styles.select}
+          aria-label={t('taskList.sortLabel')}
           value={sort}
           onChange={(e) => {
             setSort(e.target.value as SortMode);
             setPage(1);
           }}
         >
-          <option value="newest">최신순</option>
-          <option value="oldest">오래된순</option>
-          <option value="taskId">taskId순</option>
+          {SORT_MODES.map((mode) => (
+            <option key={mode} value={mode}>{t(`taskList.sort.${mode}` as MessageKey)}</option>
+          ))}
         </select>
       </div>
 
+      {pageItems.length === 0 ? <p className={styles.empty}>{t('taskList.empty')}</p> : null}
       <ul className={styles.list}>
         {pageItems.map((task) => (
           <li key={task.taskId}>
             <button
               type="button"
               className={`${styles.card} ${selectedTaskId === task.taskId ? styles.cardSelected : ''}`}
+              aria-pressed={selectedTaskId === task.taskId}
               onClick={() => onSelectTask(task.taskId)}
             >
               <div className={styles.cardTop}>
                 <code className={styles.taskId}>{task.taskId}</code>
                 <StatusBadge status={task.status} />
               </div>
-              <p className={styles.title}>{task.title || '(제목 없음)'}</p>
+              <p className={styles.title}>{task.title || t('taskList.untitled')}</p>
               <div className={styles.metaRow}>
                 <ScaleBadge scale={task.scale} />
                 <span>{task.actor || '-'}</span>
-                <span className={styles.dot}>•</span>
+                <span className={styles.dot} aria-hidden="true">•</span>
                 <RelativeTime value={task.updatedAt} />
               </div>
             </button>
@@ -114,17 +125,15 @@ export function TaskList({ tasks, selectedTaskId, onSelectTask }: Props) {
         ))}
       </ul>
 
-      <div className={styles.pagination}>
+      <nav className={styles.pagination} aria-label={t('taskList.paginationLabel')}>
         <button type="button" disabled={safePage <= 1} onClick={() => setPage((p) => Math.max(1, p - 1))}>
-          이전
+          {t('taskList.previous')}
         </button>
-        <span>
-          {safePage} / {totalPages}
-        </span>
+        <span>{t('taskList.pageOf', { page: safePage, total: totalPages })}</span>
         <button type="button" disabled={safePage >= totalPages} onClick={() => setPage((p) => Math.min(totalPages, p + 1))}>
-          다음
+          {t('taskList.next')}
         </button>
-      </div>
+      </nav>
     </section>
   );
 }

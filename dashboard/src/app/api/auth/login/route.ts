@@ -28,7 +28,7 @@ export async function POST(request: NextRequest): Promise<Response> {
   if (blocked) return blocked;
 
   if (isSetupRequired()) {
-    return applyCors(request, NextResponse.json({ error: 'Setup required' }, { status: 403 }));
+    return applyCors(request, NextResponse.json({ error: 'Setup required', code: 'setup_required' }, { status: 403 }));
   }
 
   const ip = getClientIp(request);
@@ -37,21 +37,21 @@ export async function POST(request: NextRequest): Promise<Response> {
   try {
     body = await request.json();
   } catch {
-    return applyCors(request, NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 }));
+    return applyCors(request, NextResponse.json({ error: 'Invalid JSON body', code: 'invalid_json' }, { status: 400 }));
   }
 
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
-    return applyCors(request, NextResponse.json({ error: 'Invalid request body' }, { status: 400 }));
+    return applyCors(request, NextResponse.json({ error: 'Invalid request body', code: 'invalid_body' }, { status: 400 }));
   }
 
   const { username, password } = body as Record<string, unknown>;
 
   if (typeof username !== 'string' || !username.trim()) {
-    return applyCors(request, NextResponse.json({ error: 'username is required' }, { status: 400 }));
+    return applyCors(request, NextResponse.json({ error: 'username is required', code: 'username_required' }, { status: 400 }));
   }
 
   if (typeof password !== 'string') {
-    return applyCors(request, NextResponse.json({ error: 'password is required' }, { status: 400 }));
+    return applyCors(request, NextResponse.json({ error: 'password is required', code: 'password_required' }, { status: 400 }));
   }
 
   const usernameNormalized = username.trim();
@@ -61,7 +61,7 @@ export async function POST(request: NextRequest): Promise<Response> {
     return applyCors(
       request,
       NextResponse.json(
-        { error: 'Too many attempts. Try again later.' },
+        { error: 'Too many attempts. Try again later.', code: 'rate_limited' },
         {
           status: 429,
           headers: { 'Retry-After': String(rateLimit.retryAfterSeconds) },
@@ -74,7 +74,7 @@ export async function POST(request: NextRequest): Promise<Response> {
 
   if (!valid) {
     recordFailure(ip, usernameNormalized);
-    return applyCors(request, NextResponse.json({ error: 'Invalid credentials' }, { status: 401 }));
+    return applyCors(request, NextResponse.json({ error: 'Invalid credentials', code: 'invalid_credentials' }, { status: 401 }));
   }
 
   recordSuccess(ip, usernameNormalized);

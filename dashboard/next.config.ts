@@ -7,8 +7,16 @@ const dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const nextConfig: NextConfig = {
   output: 'standalone',
-  outputFileTracingRoot: dirname,
+  outputFileTracingRoot: path.resolve(dirname, '..'),
   serverExternalPackages: ['bcryptjs'],
+  webpack(config) {
+    config.resolve.extensionAlias = {
+      ...(config.resolve.extensionAlias || {}),
+      '.js': ['.ts', '.tsx', '.js'],
+      '.mjs': ['.mts', '.mjs'],
+    };
+    return config;
+  },
   images: {
     unoptimized: true,
   },

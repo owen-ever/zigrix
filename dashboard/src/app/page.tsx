@@ -2,8 +2,10 @@ import { cookies } from 'next/headers';
 import { redirect } from 'next/navigation';
 import { DashboardClient } from '@/components/DashboardClient';
 import { SESSION_COOKIE_NAME, verifySession } from '@/lib/auth';
+import { loadCanonicalOverview } from '@/lib/canonical-control';
 import { createZigrixStore } from '@/lib/zigrix-store';
 import { resolveZigrixVersion } from '@/lib/zigrix-version';
+import type { DashboardOverviewData } from '@/types/dashboard';
 
 export const dynamic = 'force-dynamic';
 
@@ -18,12 +20,16 @@ export default async function HomePage() {
     redirect('/login');
   }
 
-  const overview = store.loadOverview();
+  const compatibilityOverview = store.loadOverview();
+  const initialOverview: DashboardOverviewData = {
+    canonical: loadCanonicalOverview(),
+    compatibility: { overview: compatibilityOverview },
+  };
   const zigrixVersion = resolveZigrixVersion();
 
   return (
     <DashboardClient
-      initialOverview={overview}
+      initialOverview={initialOverview}
       initialSelectedTaskId={null}
       initialTaskDetail={null}
       initialConversation={null}

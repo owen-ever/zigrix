@@ -9,8 +9,10 @@
 
 .header {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
+  gap: var(--space-2) var(--space-3);
   border: 1px solid var(--color-border);
   border-radius: 12px;
   background: var(--color-bg-card);
@@ -33,6 +35,7 @@
 
 .headerRight {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
@@ -153,5 +156,339 @@
 
   .left {
     max-height: 420px;
+  }
+}
+
+.canonicalPanel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.canonicalHeading,
+.cardHeadingRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.cardHeadingRow > label {
+  min-width: 0;
+}
+
+.cardHeadingRow select {
+  max-width: 100%;
+}
+
+.canonicalHeading {
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  background: var(--color-bg-card);
+  padding: 12px 14px;
+}
+
+.canonicalHeading h1,
+.canonicalCard h2,
+.commandSection h2,
+.commandHistory h2 {
+  margin: 0;
+}
+
+.canonicalHeading span {
+  color: var(--color-text-muted);
+  font-size: 12px;
+}
+
+.canonicalGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.canonicalCard,
+.commandSection,
+.commandHistory {
+  min-width: 0;
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  background: var(--color-bg-card);
+  padding: 12px;
+}
+
+.canonicalCard {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.canonicalCard h3 {
+  margin: 6px 0 0;
+  font-size: 14px;
+}
+
+.canonicalCard select,
+.commandSection select,
+.commandSection input,
+.commandSection textarea {
+  border: 1px solid var(--color-border);
+  border-radius: 7px;
+  background: #0d0d0d;
+  color: var(--color-text);
+  padding: 7px 8px;
+}
+
+.goalList {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 8px;
+}
+
+.goalButton,
+.goalActive {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  background: #0d0d0d;
+  color: var(--color-text);
+  padding: 9px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.goalButton span,
+.goalActive span {
+  color: var(--color-text-muted);
+  font-size: 12px;
+}
+
+.goalActive {
+  border-color: var(--color-accent);
+  background: color-mix(in srgb, var(--color-accent) 13%, #0d0d0d);
+}
+
+.factList {
+  margin: 0;
+}
+
+.factList div {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.factList dt {
+  color: var(--color-text-muted);
+}
+
+.factList dd {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.compactList,
+.worktreeList {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.compactList li,
+.worktreeList > li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  border-bottom: 1px solid var(--color-border);
+  padding-bottom: 7px;
+}
+
+.compactList li:last-child,
+.worktreeList > li:last-child {
+  border-bottom: 0;
+}
+
+.compactList span,
+.compactList strong,
+.worktreeList span {
+  color: var(--color-text-muted);
+  font-size: 12px;
+}
+
+.worktreeList > li {
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.worktreeList > li > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.worktreeList small {
+  overflow-wrap: anywhere;
+}
+
+.commandSection {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.commandTarget {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.commandGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.commandForm {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 7px;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  padding: 10px;
+}
+
+.commandForm label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  color: var(--color-text-muted);
+  font-size: 12px;
+}
+
+.commandForm textarea {
+  min-height: 68px;
+  resize: vertical;
+}
+
+.commandForm button {
+  align-self: flex-start;
+  border: 1px solid var(--color-border);
+  border-radius: 7px;
+  background: #0d0d0d;
+  color: var(--color-text);
+  padding: 7px 10px;
+  cursor: pointer;
+}
+
+.commandForm button:disabled,
+.headerRight button:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.controlReason {
+  color: var(--status-blocked);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.success {
+  margin: 0;
+  color: var(--status-reported);
+}
+
+.commandHistory {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tableScroll {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.tableScroll table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+}
+
+.tableScroll th,
+.tableScroll td {
+  border-bottom: 1px solid var(--color-border);
+  padding: 7px;
+  white-space: nowrap;
+}
+
+.tableScroll th {
+  color: var(--color-text-muted);
+  font-size: 12px;
+}
+
+.legacyDetails {
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  background: var(--color-bg-card);
+}
+
+.legacyDetails > summary {
+  padding: 12px 14px;
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.legacyDetails:lang(ko) > summary {
+  word-break: keep-all;
+}
+
+.legacyContent {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 0 12px 12px;
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.canonicalPanel button:focus-visible,
+.canonicalPanel input:focus-visible,
+.canonicalPanel textarea:focus-visible,
+.canonicalPanel select:focus-visible,
+.legacyDetails > summary:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+@media (max-width: 760px) {
+  .canonicalGrid,
+  .commandGrid {
+    grid-template-columns: 1fr;
+  }
+
+  .canonicalHeading,
+  .cardHeadingRow,
+  .commandTarget {
+    align-items: stretch;
+    flex-direction: column;
   }
 }

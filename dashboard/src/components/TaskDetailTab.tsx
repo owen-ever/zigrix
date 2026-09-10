@@ -3,6 +3,7 @@
 import { useMemo, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import type { ZigrixTaskDetailData } from '@/types/dashboard';
+import { useLocale } from '@/i18n/LocaleProvider';
 import { StatusBadge } from './StatusBadge';
 import { ScaleBadge } from './ScaleBadge';
 import { RelativeTime } from './RelativeTime';
@@ -11,8 +12,6 @@ import styles from './TaskDetailTab.module.css';
 type Props = {
   selectedTaskId: string | null;
   detail: ZigrixTaskDetailData | null;
-  onCancelTask: (taskId: string) => Promise<void>;
-  cancelling: boolean;
 };
 
 type ExecutionUnit = {
@@ -28,7 +27,8 @@ function doneCount(packages: Array<{ status?: string }> = []) {
   return packages.filter((pkg) => ['DONE', 'REPORTED', 'DONE_PENDING_REPORT', 'COMPLETED'].includes((pkg.status || '').toUpperCase())).length;
 }
 
-export function TaskDetailTab({ selectedTaskId, detail, onCancelTask, cancelling }: Props) {
+export function TaskDetailTab({ selectedTaskId, detail }: Props) {
+  const { t } = useLocale();
   const [expanded, setExpanded] = useState(false);
 
   const executionUnits = useMemo(() => {
@@ -37,15 +37,14 @@ export function TaskDetailTab({ selectedTaskId, detail, onCancelTask, cancelling
   }, [detail]);
 
   if (!selectedTaskId) {
-    return <div className={styles.empty}>태스크를 선택해 주세요.</div>;
+    return <div className={styles.empty}>{t('detail.selectTask')}</div>;
   }
 
   if (!detail || detail.task.taskId !== selectedTaskId) {
-    return <div className={styles.empty}>태스크 정보를 불러오는 중...</div>;
+    return <div className={styles.empty}>{t('detail.loading')}</div>;
   }
 
   const status = detail.task.status;
-  const canCancel = status === 'OPEN' || status === 'IN_PROGRESS';
 
   const specLines = (detail.spec.preview || '').split(/\r?\n/);
   const preview = expanded ? specLines : specLines.slice(0, 20);
@@ -59,7 +58,7 @@ export function TaskDetailTab({ selectedTaskId, detail, onCancelTask, cancelling
     <div className={styles.wrap}>
       <div className={styles.header}>
         <div>
-          <h3>{detail.task.title || '(제목 없음)'}</h3>
+          <h3>{detail.task.title || t('taskList.untitled')}</h3>
           <code>{detail.task.taskId}</code>
         </div>
         <div className={styles.badges}>
@@ -69,25 +68,15 @@ export function TaskDetailTab({ selectedTaskId, detail, onCancelTask, cancelling
       </div>
 
       <div className={styles.metaRow}>
-        <span>생성: <RelativeTime value={detail.spec.metadata.createdAt || null} /></span>
-        <span>업데이트: <RelativeTime value={detail.task.updatedAt} /></span>
+        <span>{t('detail.created')}: <RelativeTime value={detail.spec.metadata.createdAt || null} /></span>
+        <span>{t('detail.updated')}: <RelativeTime value={detail.task.updatedAt} /></span>
       </div>
 
-      {canCancel && (
-        <button
-          type="button"
-          className={styles.cancelButton}
-          onClick={() => onCancelTask(detail.task.taskId)}
-          disabled={cancelling}
-        >
-          {cancelling ? '취소 중...' : '태스크 취소'}
-        </button>
-      )}
 
       <section className={styles.section}>
-        <h4>Execution Units</h4>
+        <h4>{t('detail.executionUnits')}</h4>
         {executionUnits.length === 0 ? (
-          <p className={styles.muted}>Execution Units 정보가 없습니다.</p>
+          <p className={styles.muted}>{t('detail.noExecutionUnits')}</p>
         ) : (
           <div className={styles.units}>
             {executionUnits.map((unit, idx) => {
@@ -98,15 +87,22 @@ export function TaskDetailTab({ selectedTaskId, detail, onCancelTask, cancelling
               return (
                 <article key={unit.unitId || `${unit.title || 'unit'}-${idx}`} className={styles.unitCard}>
                   <div className={styles.unitTop}>
-                    <strong>{unit.title || unit.unitId || `Unit ${idx + 1}`}</strong>
+                    <strong>{unit.title || unit.unitId || t('detail.unitFallback', { index: idx + 1 })}</strong>
                     <span>{unit.status || '-'}</span>
                   </div>
                   <div className={styles.unitMeta}>
-                    <span>unitId: {unit.unitId || '-'}</span>
-                    <span>owner: {unit.owner || unit.workerAgent || '-'}</span>
+                    <span>{t('detail.unitId')}: {unit.unitId || '-'}</span>
+                    <span>{t('detail.owner')}: {unit.owner || unit.workerAgent || '-'}</span>
                     <span>{done}/{total}</span>
                   </div>
-                  <div className={styles.progressTrack}>
+                  <div
+                    className={styles.progressTrack}
+                    role="progressbar"
+                    aria-label={t('detail.unitProgress', { done, total })}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={percent}
+                  >
                     <div className={styles.progressFill} style={{ width: `${percent}%` }} />
                   </div>
                 </article>
@@ -117,15 +113,15 @@ export function TaskDetailTab({ selectedTaskId, detail, onCancelTask, cancelling
       </section>
 
       <section className={styles.section}>
-        <h4>Evidence</h4>
+        <h4>{t('detail.evidence')}</h4>
         {requiredAgents.length === 0 ? (
-          <p className={styles.muted}>증적 제출 정보가 없습니다.</p>
+          <p className={styles.muted}>{t('detail.noEvidence')}</p>
         ) : (
           <ul className={styles.evidenceList}>
             {requiredAgents.map((agentId) => (
               <li key={agentId}>
                 <span>{agentId}</span>
-                <span>{evidenceAgents.has(agentId) ? '제출됨' : '미제출'}</span>
+                <span>{evidenceAgents.has(agentId) ? t('detail.submitted') : t('detail.notSubmitted')}</span>
               </li>
             ))}
           </ul>
@@ -133,13 +129,13 @@ export function TaskDetailTab({ selectedTaskId, detail, onCancelTask, cancelling
       </section>
 
       <section className={styles.section}>
-        <h4>Spec Preview</h4>
+        <h4>{t('detail.specPreview')}</h4>
         {specLines.length === 0 ? (
-          <p className={styles.muted}>스펙 파일이 없습니다.</p>
+          <p className={styles.muted}>{t('detail.noSpec')}</p>
         ) : (
           <>
-            <button type="button" className={styles.toggle} onClick={() => setExpanded((v) => !v)}>
-              {expanded ? '접기' : '펼치기'}
+            <button type="button" className={styles.toggle} aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
+              {expanded ? t('detail.collapse') : t('detail.expand')}
             </button>
             <div className={styles.markdown}>
               <ReactMarkdown>{preview.join('\n')}</ReactMarkdown>

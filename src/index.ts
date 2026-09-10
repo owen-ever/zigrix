@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { Command } from 'commander';
 
@@ -26,18 +27,20 @@ import { getConfigValue, loadConfig, writeConfigFile, writeDefaultConfig } from 
 import type { ZigrixConfig } from './config/schema.js';
 import { zigrixConfigJsonSchema } from './config/schema.js';
 import { gatherDoctor, gatherDoctorFailure, renderDoctorText } from './doctor.js';
-import { importOrchestrationState } from './migrate/import-orchestration.js';
+import { importOrchestrationState, rollbackMigration } from './migrate/import-orchestration.js';
 import { runOnboard } from './onboard.js';
 import { dispatchTask, resolveConfiguredProjectDir } from './orchestration/dispatch.js';
 import { collectEvidence, mergeEvidence } from './orchestration/evidence.js';
 import { finalizeTask } from './orchestration/finalize.js';
+import { registerLocalControlCommands } from './orchestration/local-control-cli.js';
 import { runPipeline } from './orchestration/pipeline.js';
 import { renderReport } from './orchestration/report.js';
 import { completeWorker, prepareWorker, registerWorker } from './orchestration/worker.js';
 import { listRules, renderTemplate, validateRules, type TemplateKind } from './rules/templates.js';
 import { runWorkflow, summarizeRun } from './runner/run.js';
 import { loadRunRecord } from './runner/store.js';
-import { ensureBaseState, resolvePaths } from './state/paths.js';
+import { resolvePaths } from './state/paths.js';
+import { readAuthorityMarker } from './state/authority.js';
 import {
   applyStalePolicy,
   bindOrchestratorSession,
@@ -46,13 +49,126 @@ import {
   listTaskEvents,
   listTasks,
   loadTask,
+  initializeLegacyState,
   rebuildIndex,
+  resetLegacyState,
   recordTaskProgress,
   resolveTaskPaths,
   updateTaskStatus,
 } from './state/tasks.js';
 import { verifyState } from './state/verify.js';
 import { runDashboard, DASHBOARD_DEFAULT_PORT } from './dashboard.js';
+
+export {
+  TASK_DISPATCHABLE_LIFECYCLES,
+  TASK_EDGE_DETACHABLE_PREREQUISITE_LIFECYCLES,
+  TASK_TOPOLOGY_MUTABLE_LIFECYCLES,
+  TaskDagMutationDenied,
+  addEdgeToDag,
+  addTaskToDag,
+  buildAddEdgeMutationPlan,
+  buildAddTaskMutationPlan,
+  buildRemoveEdgeMutationPlan,
+  buildRemoveTaskMutationPlan,
+  recomputeTaskReadiness,
+  removeEdgeFromDag,
+  removeTaskFromDag,
+  validateTaskDag,
+  validateTaskDagTopologyMutation,
+} from './orchestration/task-dag.js';
+export type {
+  TaskReadiness,
+  TaskReadinessBlocker,
+  TaskReadinessBlockerReason,
+  TaskReadinessContext,
+} from './orchestration/task-dag.js';
+export {
+  bootstrapCanonicalDispatch,
+  buildDispatchAttemptChildWrite,
+  validateDispatchContext,
+} from './orchestration/dispatch.js';
+export type {
+  CanonicalDispatchBootstrap,
+  CanonicalDispatchAttemptChildWrite,
+  DispatchAdapterCapability,
+  DispatchContext,
+  DispatchDependencySnapshot,
+  DispatchGateSnapshot,
+  DispatchRepositoryBinding,
+  DispatchWorktreeBinding,
+} from './orchestration/dispatch.js';
+export {
+  DefaultWorktreeManager,
+  MutationCoordinatorWorktreeOperationAuthority,
+  WorktreeManagerError,
+  createWorktreeManager,
+} from './orchestration/worktree-manager.js';
+export type {
+  CleanupCoordinator,
+  CleanupWorktreeRequest,
+  CleanupWorktreeResult,
+  GitEffectAuthority,
+  GitInvocation,
+  GitResult,
+  GitRunner,
+  PreparedRepository,
+  PreparedRepositorySet,
+  PreparedWorktreeResult,
+  RepositoryIdentity,
+  RepositoryRequest,
+  WorktreeManager,
+  WorktreeManagerErrorCode,
+  WorktreeManagerOptions,
+  WorktreeOperationAuthority,
+  MutationCoordinatorWorktreeOperationAuthorityOptions,
+} from './orchestration/worktree-manager.js';
+export {
+  buildRepositoryChildWrite,
+  buildRepositoryRecord,
+  readRepositoryRecord,
+  validateRepositoryRecord,
+  validateRepositoryRecordTransition,
+} from './state/worktrees.js';
+export type {
+  CanonicalChildWriteDescription,
+  RepositoryBinding,
+  RepositoryRecord,
+} from './state/worktrees.js';
+export {
+  sameRuntimeAdapterCompositionIdentity,
+  validateRuntimeAdapterCompositionIdentity,
+  validateRuntimeStartInspection,
+  validateRuntimeStartInspectionRequest,
+} from './runtime/adapter.js';
+export type {
+  RuntimeAdapterCompositionIdentity,
+  RuntimeAdapterStartAuthority,
+  RuntimeStartAbsenceProof,
+  RuntimeStartedInspection,
+  RuntimeStartInspection,
+  RuntimeStartInspectionRequest,
+} from './runtime/adapter.js';
+export * from './runtime/adapter.js';
+export * from './runtime/fake-adapter.js';
+export * from './runtime/local-process-adapter.js';
+export * from './orchestration/supervisor.js';
+export * from './orchestration/runtime-control-plane.js';
+export {
+  CanonicalRuntimeService,
+} from './orchestration/canonical-runtime.js';
+export type {
+  CanonicalDispatchFactsProvider,
+  CanonicalDispatchRequest,
+  CanonicalDispatchResult,
+  CanonicalRuntimeServiceOptions,
+  RuntimeServiceTimers,
+} from './orchestration/canonical-runtime.js';
+export * from './state/dashboard-commands.js';
+export * from './orchestration/dashboard-control.js';
+export { createLocalControlPlane, LocalControlPlane } from './orchestration/local-control-plane.js';
+export type { LocalControlPlaneOptions, LocalCapabilityReasonCode } from './orchestration/local-control-plane.js';
+export type { LocalRunManifest } from './orchestration/local-runtime.js';
+export { runtimeEvidenceManifestPath } from './runtime/evidence-manifest.js';
 
 const STATUS_MAP: Record<string, string> = {
   start: 'IN_PROGRESS',
@@ -109,9 +225,39 @@ function requireYes(yes?: boolean, action = 'perform this action'): void {
   }
 }
 
+function parsePositiveSafeInteger(raw: string, optionName: string): number {
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new Error(`invalid ${optionName}: expected a positive safe integer`);
+  }
+  return parsed;
+}
+
 function loadRuntime() {
   const loaded = loadConfig();
   return { ...loaded, paths: resolvePaths(loaded.config) };
+}
+
+export function isExecutableEntrypoint(
+  moduleUrl = import.meta.url,
+  executablePath = process.argv[1],
+): boolean {
+  if (!executablePath) return false;
+  try {
+    return fs.realpathSync(fileURLToPath(moduleUrl)) === fs.realpathSync(executablePath);
+  } catch {
+    return path.resolve(fileURLToPath(moduleUrl)) === path.resolve(executablePath);
+  }
+}
+
+function assertLegacyDispatchAuthority(paths: ReturnType<typeof resolvePaths>): void {
+  const authority = readAuthorityMarker(paths);
+  if (authority.state === 'canonical') {
+    throw new Error('legacy_dispatch_disabled: canonical Goal dispatch authority is active');
+  }
+  if (authority.state === 'corrupt_canonical') {
+    throw new Error('corrupt_canonical: legacy dispatch is disabled until canonical authority is recovered');
+  }
 }
 
 function resolveAgentsStateDir(config: ZigrixConfig): string | null {
@@ -136,6 +282,20 @@ function runImportOrchestrationCommand(fromDir: string, yes?: boolean): Record<s
   requireYes(yes, 'import legacy orchestration state');
   const loaded = loadRuntime();
   return importOrchestrationState(loaded.paths, { fromDir });
+}
+
+function runRollbackOrchestrationCommand(
+  epoch: string,
+  authorityGeneration: string,
+  yes?: boolean,
+): Record<string, unknown> {
+  requireYes(yes, 'rollback orchestration migration');
+  const expectedAuthorityGeneration = parsePositiveSafeInteger(
+    authorityGeneration,
+    '--authority-generation',
+  );
+  const loaded = loadRuntime();
+  return rollbackMigration(loaded.paths, { epoch, expectedAuthorityGeneration });
 }
 
 function listRuntimePathValues(
@@ -209,6 +369,7 @@ program
   .version(pkgVersion);
 
 const config = program.command('config').description('Inspect Zigrix config');
+registerLocalControlCommands(program);
 const pathCmd = program.command('path').description('Resolve runtime paths from Zigrix config');
 const agent = program
   .command('agent')
@@ -301,8 +462,7 @@ program
     console.error('⚠️  "zigrix init" is deprecated. Use "zigrix onboard" instead.');
     const configPath = writeDefaultConfig(Boolean(options.yes));
     const loaded = loadRuntime();
-    ensureBaseState(loaded.paths);
-    rebuildIndex(loaded.paths);
+    initializeLegacyState(loaded.paths);
     printValue(
       { ok: true, path: configPath, deprecated: true, useInstead: 'zigrix onboard' },
       options.json,
@@ -819,19 +979,7 @@ reset
   .action((options) => {
     requireYes(options.yes, 'reset runtime state');
     const loaded = loadRuntime();
-    // Remove task data but preserve config and rules
-    for (const dir of [
-      loaded.paths.tasksDir,
-      loaded.paths.evidenceDir,
-      loaded.paths.promptsDir,
-      loaded.paths.runsDir,
-    ]) {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-    fs.rmSync(loaded.paths.eventsFile, { force: true });
-    fs.rmSync(loaded.paths.indexFile, { force: true });
-    ensureBaseState(loaded.paths);
-    const index = rebuildIndex(loaded.paths);
+    const index = resetLegacyState(loaded.paths);
     printValue({ ok: true, action: 'reset.state', baseDir: loaded.paths.baseDir, index }, true);
   });
 
@@ -865,6 +1013,24 @@ migrate
     printValue(runImportOrchestrationCommand(options.from, options.yes), true);
   });
 
+migrate
+  .command('rollback-orchestration')
+  .description('Rollback orchestration migration before the first canonical business mutation')
+  .requiredOption('--epoch <epoch>')
+  .requiredOption('--authority-generation <generation>')
+  .option('--yes')
+  .option('--json')
+  .action((options) => {
+    printValue(
+      runRollbackOrchestrationCommand(
+        options.epoch,
+        options.authorityGeneration,
+        options.yes,
+      ),
+      options.json,
+    );
+  });
+
 program
   .command('index-rebuild')
   .option('--json')
@@ -887,6 +1053,7 @@ task
   .option('--json')
   .action((options) => {
     const loaded = loadRuntime();
+    assertLegacyDispatchAuthority(loaded.paths);
     const result = dispatchTask(loaded.paths, loaded.config, {
       title: options.title,
       description: options.description,
@@ -1324,7 +1491,9 @@ program
     await runDashboard({ port });
   });
 
-program.parseAsync(process.argv).catch((error) => {
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exitCode = 1;
-});
+if (isExecutableEntrypoint()) {
+  program.parseAsync(process.argv).catch((error) => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  });
+}

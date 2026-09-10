@@ -46,6 +46,14 @@ export function isPortBusy(port: number): Promise<boolean> {
   });
 }
 
+export function resolveDashboardWorkerEntrypoint(distIndexPath: string): string {
+  const entrypoint = path.resolve(distIndexPath, '..', 'orchestration', 'dashboard-worker.js');
+  if (!fs.existsSync(entrypoint) || !fs.statSync(entrypoint).isFile()) {
+    throw new Error(`Dashboard canonical worker not found at ${entrypoint}. This is a packaging error.`);
+  }
+  return entrypoint;
+}
+
 export interface RunDashboardOptions {
   port?: number;
 }
@@ -126,6 +134,8 @@ export async function runDashboard(options: RunDashboardOptions = {}): Promise<v
     );
   }
 
+  const workerEntrypoint = resolveDashboardWorkerEntrypoint(selfPath);
+
   // --- Port conflict check ---
   const busy = await isPortBusy(port);
   if (busy) {
@@ -149,6 +159,7 @@ export async function runDashboard(options: RunDashboardOptions = {}): Promise<v
       ...gatewayEnv,
       PORT: String(port),
       HOSTNAME: '0.0.0.0',
+      ZIGRIX_CANONICAL_WORKER_ENTRYPOINT: workerEntrypoint,
     },
   });
 

@@ -37,7 +37,38 @@ function readTaskMeta(tmpRoot: string, taskId: string): Record<string, unknown> 
 function writeTaskMeta(tmpRoot: string, taskId: string, patch: Record<string, unknown>): void {
   const metaPath = path.join(tmpRoot, '.zigrix', 'tasks', `${taskId}.meta.json`);
   const current = readTaskMeta(tmpRoot, taskId);
-  fs.writeFileSync(metaPath, `${JSON.stringify({ ...current, ...patch }, null, 2)}\n`, 'utf8');
+  const eventsPath = path.join(tmpRoot, '.zigrix', 'tasks.jsonl');
+  const events = fs.readFileSync(eventsPath, 'utf8').trimEnd().split(/\r?\n/).map((line) =>
+    JSON.parse(line) as Record<string, unknown>);
+  const commits = events.flatMap((event, index) => {
+    const commit = event.legacyTaskCommit;
+    if (!commit || typeof commit !== 'object' || Array.isArray(commit)) return [];
+    const committedTask = (commit as Record<string, unknown>).task;
+    if (!committedTask || typeof committedTask !== 'object' || Array.isArray(committedTask)) return [];
+    return (committedTask as Record<string, unknown>).taskId === taskId
+      ? [{ index, commit: commit as Record<string, unknown>, task: committedTask as Record<string, unknown> }]
+      : [];
+  });
+  const next = { ...current, ...patch };
+  const targetUpdatedAt = Date.parse(String(next.updatedAt));
+  if (!Number.isFinite(targetUpdatedAt) || commits.length === 0) {
+    throw new Error(`stale test fixture lacks a valid committed timestamp for ${taskId}`);
+  }
+  const originalCreatedAt = Date.parse(String(next.createdAt));
+  const createdAt = new Date(Math.min(
+    Number.isFinite(originalCreatedAt) ? originalCreatedAt : targetUpdatedAt - commits.length - 1,
+    targetUpdatedAt - commits.length - 1,
+  )).toISOString();
+  next.createdAt = createdAt;
+  for (const [offset, entry] of commits.entries()) {
+    const updatedAt = new Date(targetUpdatedAt - (commits.length - offset - 1)).toISOString();
+    entry.commit.committedAt = updatedAt;
+    entry.commit.task = offset === commits.length - 1
+      ? { ...next, updatedAt }
+      : { ...entry.task, createdAt, updatedAt };
+  }
+  fs.writeFileSync(metaPath, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+  fs.writeFileSync(eventsPath, `${events.map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8');
 }
 
 function createInProgressTask(tmpRoot: string, env: NodeJS.ProcessEnv): string {

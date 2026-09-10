@@ -74,6 +74,15 @@ describe('dispatch and finalize', () => {
     expect(meta.requestedBy).toBe('test-user');
     expect(Array.isArray(meta.workPackages)).toBe(true);
     expect(Array.isArray(meta.executionUnits)).toBe(true);
+    const executionUnits = meta.executionUnits as Array<Record<string, unknown>>;
+    expect(executionUnits.map((unit) => ({
+      id: unit.id,
+      requiredTests: unit.requiredTests,
+    }))).toEqual([
+      { id: 'U1', requiredTests: ['validate documented scope, constraints, and edge cases'] },
+      { id: 'U2', requiredTests: ['run focused checks for the main implementation slice'] },
+      { id: 'U3', requiredTests: ['run the planned QA and regression suite'] },
+    ]);
     expect(meta.orchestratorId).toBe('orch-main');
     expect(meta.qaAgentId).toBe('qa-main');
 
